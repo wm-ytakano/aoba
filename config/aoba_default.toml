@@ -194,6 +194,10 @@ highfreq_enabled = true
 highfreq_interval_hours = 1.0
 highfreq_include_upper_air = true
 highfreq_upper_air_km = "10,20,30,50,75"
+monthly_mean_vars = ""
+snapshots_vars = ""
+highfreq_vars = ""
+cmip7_vars = ""
 
 # --- Fundamental Physical & Planetary Constants ---
 [constants]

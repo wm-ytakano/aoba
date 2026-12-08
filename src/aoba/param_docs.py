@@ -738,6 +738,22 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "`highfreq.zarr` で抽出する上層スライスの目標高度 [km]（カンマ区切り、既定 `10,20,30,50,75`＝ジェット・CRMスポンジ下/上・成層圏界面・中間圏）。各モデルの最近傍鉛直層へ自動対応。",
         "en": "Comma-separated target altitudes [km] for `highfreq.zarr` upper-air slices (default `10,20,30,50,75`: jet, below/above CRM sponge, stratopause, mesosphere); automatically mapped to nearest valid model levels.",
     },
+    "monthly_mean_vars": {
+        "ja": "`monthly.zarr` に書き出す変数名（カンマ区切り）。空文字列なら全変数を出力する。座標は常に保持され、存在しない変数名は警告を出して無視する。",
+        "en": "Comma-separated variable names written to `monthly.zarr`; empty keeps all variables. Coordinates are always kept; unknown names are warned about and ignored.",
+    },
+    "snapshots_vars": {
+        "ja": "`snapshots.zarr` に書き出す変数名（カンマ区切り）。空文字列なら全変数を出力する。",
+        "en": "Comma-separated variable names written to `snapshots.zarr`; empty keeps all variables.",
+    },
+    "highfreq_vars": {
+        "ja": "`highfreq.zarr` および `zonal_waves.zarr` に書き出す変数名（カンマ区切り、両ストア共通）。空文字列なら全変数を出力し、該当変数が 1 つもないストアは作成しない。",
+        "en": "Comma-separated variable names written to `highfreq.zarr` and `zonal_waves.zarr` (shared list); empty keeps all, and a store with no matching variable is not written.",
+    },
+    "cmip7_vars": {
+        "ja": "`cmip7_monthly.zarr` に書き出す CMIP7 変数名（カンマ区切り、例 `tas,pr,rlut`）。空文字列なら全変数を出力する。",
+        "en": "Comma-separated CMIP7 variable names written to `cmip7_monthly.zarr` (e.g. `tas,pr,rlut`); empty keeps all variables.",
+    },
 
     # =========================================================================
     # [constants] (26)

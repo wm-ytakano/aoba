@@ -180,7 +180,7 @@ monthly_mean_sample_hours = 5.0
 monthly_mean_include_2d = true
 monthly_mean_include_3d = true
 monthly_mean_include_subgrid_2d = false
-snapshots_enabled = true
+snapshots_enabled = false
 snapshots_periods_per_year = 12
 snapshots_include_2d = true
 snapshots_include_3d = true
@@ -188,12 +188,16 @@ snapshots_include_subgrid_2d = false
 restart_interval_years = 1
 restart_monthly = true
 cmip7_output_enabled = true
-cmip7_include_plev19 = true
-cmip7_include_ocean_3d = true
-highfreq_enabled = true
+cmip7_include_plev19 = false
+cmip7_include_ocean_3d = false
+highfreq_enabled = false
 highfreq_interval_hours = 1.0
 highfreq_include_upper_air = true
 highfreq_upper_air_km = "10,20,30,50,75"
+monthly_mean_vars = "asr,olr,clt,lwp,iwp,prw,precip_mm_day,precip_snow_mm_day,evap_mm_day,lw_dn_sfc,sw1_dir_sfc,sw1_dif_sfc,sw2_dir_sfc,sw2_dif_sfc,tau_x_sfc,tau_y_sfc,t_canopy,t_ocean_ml,m_seaice,siconc,sithick,swe_land,w_root,runoff_total,aod_ss,aod_so4,aod_bc,aod_oc,dust_col_kgm2,lai,gpp,npp_land,nbp_land,c_veg,c_soil,fire_c_flux,h_canopy,f_evg,f_c4,koppen_code,koppen_major,ocn_eta,ocn_sss,ocn_h_bl,ocn_fgco2,ocn_intpp,ocn_chl_sfc,temp,u_zonal,v_merid,q_v,ocn_temp,ocn_sal"
+snapshots_vars = ""
+highfreq_vars = ""
+cmip7_vars = "tas,pr,rlut,rsut,rsdt,ts,psl,clt,hfls,hfss,tos,siconc"
 
 # --- Fundamental Physical & Planetary Constants ---
 [constants]

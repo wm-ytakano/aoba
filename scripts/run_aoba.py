@@ -2397,6 +2397,41 @@ _SUBGRID_2D_UNITS: dict[str, str] = {
 }
 
 
+_OUTPUT_VAR_WARNED: set[tuple[str, str]] = set()
+
+
+def _parse_output_var_list(spec: str) -> list[str]:
+    """Parse a comma-separated `[output].*_vars` string into variable names (empty -> no filtering)."""
+    return [v.strip() for v in str(spec or "").split(",") if v.strip()]
+
+
+def _filter_output_vars(ds: xr.Dataset, keep: list[str], stream: str, warn: bool = True) -> xr.Dataset | None:
+    """Keep only `keep` among time-dependent data variables.
+
+    Coordinates and static (no `time` dim) variables such as mesh/topography metadata are always retained.
+    Returns `ds` unchanged when `keep` is empty, and `None` when no requested time-dependent variable exists
+    in `ds` so the caller can skip writing an empty store. Requested names missing from `ds` are warned once.
+    """
+    if not keep:
+        return ds
+    timed = [v for v in ds.data_vars if "time" in ds[v].dims]
+    for name in keep:
+        if warn and name not in timed and (stream, name) not in _OUTPUT_VAR_WARNED:
+            _OUTPUT_VAR_WARNED.add((stream, name))
+            print(f"[AOBA OUTPUT] {stream}: requested variable '{name}' not in this stream; ignored", flush=True)
+    drop = [v for v in timed if v not in keep]
+    if len(drop) == len(timed):
+        return None
+    return ds.drop_vars(drop)
+
+
+def _append_filtered(ds: xr.Dataset, store: Path, keep: list[str], stream: str, warn: bool = True) -> None:
+    """`append_zarr` after applying the `[output].*_vars` keep-list for `stream`."""
+    ds_f = _filter_output_vars(ds, keep, stream, warn=warn)
+    if ds_f is not None:
+        append_zarr(ds_f, store)
+
+
 def _build_monthly_mean_xarray(
     model: AOBAState,
     sums: dict[str, torch.Tensor],
@@ -3663,6 +3698,18 @@ def main() -> None:
     )
 
     steps_per_day = max(int(round(C.SECONDS_PER_DAY / cfg.dt_host)), 1)
+    keep_vars_monthly = _parse_output_var_list(getattr(out_cfg, "monthly_mean_vars", ""))
+    keep_vars_snapshots = _parse_output_var_list(getattr(out_cfg, "snapshots_vars", ""))
+    keep_vars_highfreq = _parse_output_var_list(getattr(out_cfg, "highfreq_vars", ""))
+    keep_vars_cmip7 = _parse_output_var_list(getattr(out_cfg, "cmip7_vars", ""))
+    for _stream, _keep in (
+        ("monthly", keep_vars_monthly),
+        ("snapshots", keep_vars_snapshots),
+        ("highfreq/zonal_waves", keep_vars_highfreq),
+        ("cmip7_monthly", keep_vars_cmip7),
+    ):
+        if _keep:
+            print(f"[AOBA OUTPUT] {_stream}: keeping {len(_keep)} variable(s): {', '.join(_keep)}", flush=True)
     end_days_limit = model.calendar.days_until(getattr(out_cfg, "end_date", ""))
     max_total_steps = (end_days_limit * steps_per_day) if (end_days_limit is not None and args.years is None) else None
     if end_days_limit is not None and args.years is None:
@@ -3825,9 +3872,12 @@ def main() -> None:
                             [torch.stack([hf_buf_up[k][i] for i in keep_hf], dim=0) for k in bup_keys], dim=0
                         ).detach().cpu().numpy().astype(np.float32)
                         bup_hf = {k: list(bup_arr[ki]) for ki, k in enumerate(bup_keys)}
-                append_zarr(
+                _append_filtered(
                     _build_highfreq_xarray(model, t_hf, b2_hf, bup_hf, hf_z_km, hf_k_np),
                     highfreq_zarr,
+                    keep_vars_highfreq,
+                    "highfreq",
+                    warn=False,
                 )
             if zw_buf:
                 keep_zw = _filter_unseen_indices(zonal_waves_zarr, hf_times)
@@ -3840,9 +3890,12 @@ def main() -> None:
                             [torch.stack([zw_buf[k][i] for i in keep_zw], dim=0) for k in zw_keys], dim=0
                         ).detach().cpu().numpy().astype(np.float32)
                         b_zw = {k: list(zw_arr[ki]) for ki, k in enumerate(zw_keys)}
-                    append_zarr(
+                    _append_filtered(
                         _build_zonal_waves_xarray(model, t_zw, b_zw, zm_lat_deg),
                         zonal_waves_zarr,
+                        keep_vars_highfreq,
+                        "zonal_waves",
+                        warn=False,
                     )
             hf_times.clear()
             for v in hf_buf_2d.values():
@@ -4525,7 +4578,7 @@ def main() -> None:
                         for _src_k, _dst_k in _esm_map:
                             if _src_k in mon_esm_sums:
                                 m_sums[_dst_k] = _esm_cm(mon_esm_sums[_src_k]).detach().to(m_sums_dev)
-                    append_zarr(
+                    _append_filtered(
                         _build_monthly_mean_xarray(
                             model,
                             m_sums,
@@ -4535,6 +4588,8 @@ def main() -> None:
                             include_subgrid_2d=out_cfg.monthly_mean_include_subgrid_2d,
                         ),
                         monthly_zarr,
+                        keep_vars_monthly,
+                        "monthly",
                     )
                 # Log monthly coupled + 3D OGCM spin-up monitoring metrics
                 inv_m = 1.0 / float(max(mon_cnt, 1))
@@ -4788,7 +4843,7 @@ def main() -> None:
                 mon_esm_sums.clear()
                 mon_esm_cnt = 0
                 if cmip7_acc is not None and cmip7_acc.sample_count > 0:
-                    append_zarr(cmip7_acc.to_xarray(model), cmip7_zarr)
+                    _append_filtered(cmip7_acc.to_xarray(model), cmip7_zarr, keep_vars_cmip7, "cmip7_monthly")
                     cmip7_acc.reset()
                 if getattr(model, "crm_distill", None) is not None or getattr(model, "rad_distill", None) is not None:
                     from aoba.crm_self_distill import consume_distill_shadow_maps
@@ -4819,7 +4874,7 @@ def main() -> None:
                     or out_cfg.snapshots_include_3d
                     or out_cfg.snapshots_include_subgrid_2d
                 ):
-                    append_zarr(
+                    _append_filtered(
                         export_aoba_snapshot_xarray(
                             model,
                             include_2d=out_cfg.snapshots_include_2d,
@@ -4827,6 +4882,8 @@ def main() -> None:
                             include_subgrid_2d=out_cfg.snapshots_include_subgrid_2d,
                         ),
                         snap_zarr,
+                        keep_vars_snapshots,
+                        "snapshots",
                     )
 
             cur_cal_month = model.calendar.date_at(model.sim_time_sec).month

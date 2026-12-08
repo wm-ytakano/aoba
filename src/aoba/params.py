@@ -71,6 +71,10 @@ class OutputConfig:
     highfreq_interval_hours: float = 1.0        # Output cadence [hours] for `highfreq.zarr` and `zonal_waves.zarr` (1.0 h = 24x/day; IMERG diurnal & high-freq GW)
     highfreq_include_upper_air: bool = True     # Include selected upper-air altitude slices (T, u, v, w) in `highfreq.zarr`
     highfreq_upper_air_km: str = "10,20,30,50,75"  # Target altitudes [km] for `highfreq.zarr` upper-air slices (jet, CRM lid, stratopause, mesosphere)
+    monthly_mean_vars: str = ""                 # Comma-separated variables kept in `monthly.zarr`; empty keeps all
+    snapshots_vars: str = ""                    # Comma-separated variables kept in `snapshots.zarr`; empty keeps all
+    highfreq_vars: str = ""                     # Comma-separated variables kept in `highfreq.zarr` / `zonal_waves.zarr`; empty keeps all
+    cmip7_vars: str = ""                        # Comma-separated variables kept in `cmip7_monthly.zarr`; empty keeps all
 
 
 # Module mapping for `[section]` -> `(module_obj, module_attr_name)`

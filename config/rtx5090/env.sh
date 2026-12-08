@@ -6,3 +6,4 @@ export PATH=/usr/local/cuda-12.8/bin:$PATH
 export TORCH_CUDA_ARCH_LIST="12.0"
 export AOBA_REQUIRE_CUDA_KERNELS=1   # fail loudly instead of silently falling back to slow PyTorch ops
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export AOBA_OUTPUT_DIR=/mnt/ssd/aoba_outputs  # run outputs + _mesh_cache
