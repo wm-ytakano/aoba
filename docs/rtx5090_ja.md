@@ -128,3 +128,32 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
 | `AG6z64 + OG7z36` | 約 4.6 GB（`monthly` + `snapshots` + `cmip7_monthly`） | 約 0.65 GB（`monthly` 0.63 GB + `cmip7_monthly` 0.02 GB） |
 
 制限後はリスタート `restart.pt`（1 年に 1 つ、G4: 2.4 GB、G6+G7z36: 3.7 GB）が出力の大半を占め、30 年スピンアップでは合計約 80 GB になる。出力先 `/mnt/ssd`（空き約 1.2 TB）なら容量の問題はない。
+
+## 6. 最小大気海洋結合構成
+
+大気海洋結合（風応力・熱・淡水フラックス、SST、海氷）を調べるための構成。結合に直接関わらない物質循環・化学・発雷・高層大気を外している。
+
+| ファイル | 用途 |
+| :--- | :--- |
+| [`config/rtx5090/minimal_g4z56_g7z64_spinup.toml`](../config/rtx5090/minimal_g4z56_g7z64_spinup.toml) | スピンアップ（`AG4z56 + OG7z64`, 30 年） |
+| [`config/rtx5090/minimal_ag6z56_og7z64.toml`](../config/rtx5090/minimal_ag6z56_og7z64.toml) | 本番（`AG6z56 + OG7z64`） |
+
+**残したもの**：埋め込み CRM（`enable_superparam`）と OSSP、3D OGCM（FCT-z*, GM/Redi, サブメソ, 潮汐混合）、EVP-ITD 海氷、海流相対風応力、波浪結合、河川ルーティング、地形性・非地形性重力波ドラッグ、RRTMGP＋3D-TICA、予報オゾン。陸面の生物物理（光合成・LAI・アルベド・蒸散）は陸面コアに組み込まれていて常に動く。
+
+**外したもの**（すべて `false`）：海洋 BGC・O₂/OMZ・Fe/LNOx 結合、陸域 C/N・火災、動的湖沼、MAML サブグリッド地形・湿地、ダスト・自然エアロゾル・エアロゾル放射・積雪 BC・BVOC-SOA、発雷・スプライト、水同位体、成層圏 CH₄→H₂O、OSSP シャドウ診断。
+
+**簡略化したもの**：`z_top = 65 km`, `nz = 56`, `z_sponge_base = 52 km`（68 km 以上で起動する中間圏物理が止まる）、`microphysics_scheme = "two_moment"`。
+
+**月平均出力**（43 変数）：§5 のコア気候変数から外した成分の変数（エアロゾル、炭素、海洋 BGC）を除き、3D 海流 `ocn_u_zonal`, `ocn_v_merid`, `ocn_w_vel` を加えた。
+
+### 実測（`--days-per-year 4` の短縮積分、4 日目）
+
+| 構成 | 秒/モデル日 | ピーク VRAM | 1 年あたり出力 |
+| :--- | ---: | ---: | :--- |
+| `AG6z56 + OG7z64`（最小構成） | 16.7 | 20.7 GB | `monthly` 1.5 GB, `cmip7_monthly` 0.02 GB, `restart.pt` 2.6 GB |
+| `AG4z56 + OG7z64`（最小構成） | 9.3 | 14.2 GB | `monthly` 1.1 GB, `restart.pt` 1.4 GB |
+| 参考：`AG4z64 + OG7z64`（ALL-ESM, §3） | 12.5 | 23.5 GB | — |
+
+- **ALL-ESM ではメモリ不足になった `AG6 + OG7z64`（海洋 64 層）が、最小構成では 32 GB に収まる**（ピーク 20.7 GB）。主に海洋 BGC の 3D トレーサがなくなった分である。
+- 短縮積分では月次処理が通常より高頻度に走るため、実運用は表の値より速い。通常の暦では、最小構成のスピンアップが **6.0 秒/モデル日（30 年で約 18 時間）**、ALL-ESM のスピンアップが 8.0 秒/日だった（いずれも 1 年目の最初の 2〜3 か月の値）。
+- 最小構成は ALL-ESM と平衡状態が異なる（エアロゾルが CCN を通じて雲を変えるなど）。最小構成で解析する場合は、スピンアップも最小構成で行う。
