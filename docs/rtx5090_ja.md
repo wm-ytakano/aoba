@@ -78,8 +78,10 @@ python -u scripts/run_aoba.py --config config/rtx5090/earth_g4z64_g7z64_spinup.t
 
 ```bash
 source config/rtx5090/env.sh
-python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml --init-from-restart /mnt/ssd/aoba_outputs/<spinup_run>/year_0030/restart.pt
+python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml --init-from-restart /mnt/ssd/aoba_outputs/<spinup_run>/year_0030/restart.pt --reset-clock
 ```
+
+- **`--reset-clock` を必ず付ける。** リスタートはスピンアップ 30 年目の時刻を持っており、付けないと開始年が `min(years, 31)` になる。本番構成は `years = 10` なので、10 年目の 1 年だけを回して終わってしまう。
 
 - 本番構成は `config/aoba_default.toml` から海洋の 2 行（`ocean_glevel` / `ocean_nz`）と `[output]` の出力設定（§5）だけを変えたもの。`OG7z64` 構成を使いたい場合は 40 GB 以上の GPU が必要。
 - `crm_col_chunk = 0`（自動）のままでよい。
@@ -155,5 +157,16 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
 | 参考：`AG4z64 + OG7z64`（ALL-ESM, §3） | 12.5 | 23.5 GB | — |
 
 - **ALL-ESM ではメモリ不足になった `AG6 + OG7z64`（海洋 64 層）が、最小構成では 32 GB に収まる**（ピーク 20.7 GB）。主に海洋 BGC の 3D トレーサがなくなった分である。
-- 短縮積分では月次処理が通常より高頻度に走るため、実運用は表の値より速い。通常の暦では、最小構成のスピンアップが **6.0 秒/モデル日（30 年で約 18 時間）**、ALL-ESM のスピンアップが 8.0 秒/日だった（いずれも 1 年目の最初の 2〜3 か月の値）。
+- 短縮積分では月次処理が通常より高頻度に走るため、実運用は表の値より速い。通常の暦では、最小構成のスピンアップは **6.2 秒/モデル日で、30 年全体で約 19 時間かかった**。ALL-ESM のスピンアップは 1 年目の最初の 2〜3 か月で 8.0 秒/日だった。
 - 最小構成は ALL-ESM と平衡状態が異なる（エアロゾルが CCN を通じて雲を変えるなど）。最小構成で解析する場合は、スピンアップも最小構成で行う。
+
+### 実行方法
+
+```bash
+source config/rtx5090/env.sh
+python -u scripts/run_aoba.py --config config/rtx5090/minimal_g4z56_g7z64_spinup.toml --out-dir /mnt/ssd/aoba_outputs/spinup_minimal_g4z56_g7z64_pi
+python -u scripts/run_aoba.py --config config/rtx5090/minimal_ag6z56_og7z64.toml --out-dir /mnt/ssd/aoba_outputs/prod_minimal_ag6z56_og7z64_pi \
+  --init-from-restart /mnt/ssd/aoba_outputs/spinup_minimal_g4z56_g7z64_pi/year_0030/restart.pt --reset-clock
+```
+
+本番では、大気が G4（2,562 セル）から G6（40,962 セル）に自動で再補間される。海洋格子は変わらない。
