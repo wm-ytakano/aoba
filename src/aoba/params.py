@@ -51,6 +51,8 @@ class OutputConfig:
     zarr_dir_partition: str = "yearly"          # "yearly" (`year_XXXX/`) or "single"
     daily_csv_enabled: bool = True
     daily_csv_interval_days: float = 1.0
+    daily_mean_enabled: bool = False            # Write per-cell daily means of selected 2D fields to `daily.zarr`
+    daily_mean_vars: str = "sst,prw,olr"        # Comma-separated `daily.zarr` fields: sst, ocn_sst, prw, olr, asr, precip_mm_day, t2_k, ts
     monthly_mean_enabled: bool = True
     monthly_mean_periods_per_year: int = 12     # 12 -> monthly means; 24 -> semi-monthly, etc.
     monthly_mean_sample_hours: float = 5.0      # Sampling cadence within each averaging window (coprime to 24 h to avoid diurnal aliasing)

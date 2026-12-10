@@ -658,6 +658,14 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "`daily_global.csv` の出力時間間隔 [日]（既定 1.0 日）。",
         "en": "Output cadence [days] for `daily_global.csv` (default 1.0 day).",
     },
+    "daily_mean_enabled": {
+        "ja": "選んだ 2D 場の格子ごとの日平均を `daily.zarr` に書き出す（毎ステップ積算）。",
+        "en": "Write per-cell daily means of selected 2D fields to `daily.zarr` (accumulated every step).",
+    },
+    "daily_mean_vars": {
+        "ja": "`daily.zarr` に書き出す場（カンマ区切り）: sst（大気側 SST, 陸は NaN）, ocn_sst（OGCM 最上層水温, 海洋格子）, prw（可降水量）, olr, asr, precip_mm_day, t2_k, ts。",
+        "en": "Comma-separated fields for `daily.zarr`: sst (SST seen by the atmosphere, NaN over land), ocn_sst (OGCM top-level temperature on the ocean grid), prw (column water vapour), olr, asr, precip_mm_day, t2_k, ts.",
+    },
     "monthly_mean_enabled": {
         "ja": "時間平均 2D/3D/サブグリッド気候場 `monthly.zarr` の出力を有効化。",
         "en": "Enable writing time-averaged climate fields to `monthly.zarr`.",

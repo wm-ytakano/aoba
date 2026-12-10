@@ -122,6 +122,20 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
 
 変数を足したい場合は、各 TOML の `monthly_mean_vars` に名前を追加する。ストアごとの全変数名は、`*_vars` を空にして短い積分を行い `xarray.open_zarr(...).data_vars` で確認できる。
 
+### 日平均 2D 場（`daily.zarr`）
+
+既存の出力では、格子ごとの日別の場は得られない。`daily_global.csv` は全球平均だけで、`daily_2d_t2pr.bin` は G4 以下の気温・降水に限られる。そこで、日平均を書き出す `daily.zarr` を追加した。
+
+| パラメータ | 既定 | 内容 |
+| :--- | :--- | :--- |
+| `daily_mean_enabled` | `false` | `daily.zarr`（年ごとのフォルダ）を書き出す |
+| `daily_mean_vars` | `"sst,prw,olr"` | 書き出す場（カンマ区切り） |
+
+- 選べる場：`sst`（大気が見る SST＝`t_ocean_ml`、大気格子、陸は NaN）、`ocn_sst`（OGCM 最上層水温、海洋格子、陸は NaN）、`prw`（可降水量 CWV）、`olr`, `asr`, `precip_mm_day`, `t2_k`, `ts`。
+- 毎ステップ積算した 00:00〜24:00 の平均で、時刻は各日の 12:00 になる。月平均は 5 時間ごとのサンプルを平均するので、日平均の作り方とは異なる。
+- 開放海域では `sst` と `ocn_sst` が一致する（Niño3.4 域で差は 0.03 K 未満）。`ocn_sst` は海洋格子（G7）なので、容量は大気格子の場の 4 倍になる。
+- `config/rtx5090/` の本番 3 構成では、`daily_mean_vars = "sst,prw,olr,precip_mm_day"` で有効にした。容量は G6 で 1 年あたり約 0.24 GB。スピンアップ構成では無効のまま。
+
 ### 出力容量の目安（1 モデル年あたり）
 
 | 構成 | 制限なし（既定） | 制限あり（`config/rtx5090/`） |
