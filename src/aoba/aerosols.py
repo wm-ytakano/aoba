@@ -37,7 +37,7 @@ from aoba.surface import SURF_OCEAN
 SEASALT_C0: float = 5.0e-13        # Base mass flux prefactor [kg m^-2 s^-1 (m/s)^-3.41] (~8000 Tg/yr global)
 SEASALT_V_SETTLE: float = 0.004    # Effective gravitational settling speed [m s^-1]
 SEASALT_V_DRY: float = 0.005       # Surface dry deposition velocity [m s^-1]
-SEASALT_WET_SCAV: float = 0.80     # Below-cloud wet scavenging [m^2 kg^-1] (Croft et al., 2010; matches dust.py)
+SEASALT_WET_SCAV: float = 0.45     # Below-cloud wet scavenging [m^2 kg^-1] (Croft et al., 2010; matches dust.py)
 
 # Marine DMS -> SO4 emission & oxidation (Kloster et al., 2006; Orr et al., 2017 Table 1)
 DMS_SC_A: float = 2855.7
@@ -46,11 +46,11 @@ DMS_SC_C: float = 6.0438
 DMS_SC_D: float = -0.11645
 DMS_SC_E: float = 0.00094743
 DMS_KW_COEFF: float = 6.97e-7      # Wanninkhof (2014) transfer prefactor [m s^-1 / (m/s)^2]
-DMS_TO_SO4_YIELD: float = 0.45     # Fraction of oxidized marine DMS yielding nss-SO4 particles (Kloster et al., 2006; Quinn et al., 2017) [-]
+DMS_TO_SO4_YIELD: float = 0.75     # Fraction of oxidized marine DMS yielding nss-SO4 particles (Kloster et al., 2006; Quinn et al., 2017) [-]
 M_SO4_KG_MOL: float = 0.09606      # Molar mass of SO4^2- [kg mol^-1]
 SO4_V_SETTLE: float = 0.0004       # Fine-mode sulfate settling speed [m s^-1]
-SO4_V_DRY: float = 0.0015          # Sulfate dry deposition velocity [m s^-1]
-SO4_WET_SCAV: float = 0.60         # Hygroscopic sulfate wet scavenging [m^2 kg^-1]
+SO4_V_DRY: float = 0.0004          # Sulfate dry deposition velocity [m s^-1]
+SO4_WET_SCAV: float = 0.35         # Hygroscopic sulfate wet scavenging [m^2 kg^-1]
 
 # Wildfire BC & OC removal (fine carbonaceous smoke)
 BC_V_SETTLE: float = 0.0002        # Fine BC settling speed [m s^-1]
@@ -59,11 +59,11 @@ BC_WET_SCAV: float = 0.30          # Hydrophobic->aged BC wet scavenging [m^2 kg
 BC_AGE_TAU_S: float = 1.5 * C.SECONDS_PER_DAY  # Hydrophobic -> hydrophilic BC coating timescale (~1.5 d)
 BC_FIRE_PHIL_INIT: float = 0.20    # Fresh wildfire BC hydrophilic coated fraction [-]
 BC_ANTHRO_PHIL_INIT: float = 0.15  # Fresh anthropogenic/fossil BC hydrophilic fraction [-]
-OC_WET_SCAV: float = 0.50          # Partially hydrophilic OC wet scavenging [m^2 kg^-1]
+OC_WET_SCAV: float = 0.32          # Partially hydrophilic OC wet scavenging [m^2 kg^-1]
 
 # Dry 550 nm Mass Extinction Efficiencies [m^2 kg^-1] (Chin et al., 2002 Table 2; Kinne et al., 2006)
 # At typical marine RH = 80%, hygroscopic growth f(RH) raises effective wet MEE to ~3465 (SS), ~7220 (SO4), ~4416 (OC).
-MEE_SS_550: float = 1500.0         # Dry sea salt (hygroscopic scattering, SSA_dry ~ 0.99)
+MEE_SS_550: float = 820.0          # Dry sea salt (accumulation + coarse mode mass-weighted, Kinne et al., 2006)
 MEE_SO4_550: float = 3800.0        # Dry sulfate (hygroscopic scattering, SSA_dry ~ 0.99)
 MEE_BC_550: float = 10000.0        # Black carbon (hydrophobic, strongly absorbing, SSA ~ 0.25)
 MEE_OC_550: float = 3200.0         # Dry organic carbon / SOA (moderately hygroscopic, SSA_dry ~ 0.92)
@@ -75,7 +75,7 @@ HYGRO_GAMMA_SS: float = 0.52       # f_ss(80%) = 2.31, f_ss(90%) = 3.31, cap 4.5
 HYGRO_GAMMA_SO4: float = 0.40      # f_so4(80%) = 1.90, f_so4(90%) = 2.51, cap 3.2
 HYGRO_GAMMA_BC: float = 0.00       # Hydrophobic fresh/aged BC: f_bc = 1.0
 HYGRO_GAMMA_OC: float = 0.20       # f_oc(80%) = 1.38, f_oc(90%) = 1.58, cap 1.9
-HYGRO_MAX_SS: float = 4.5
+HYGRO_MAX_SS: float = 3.2
 HYGRO_MAX_SO4: float = 3.2
 HYGRO_MAX_BC: float = 1.0
 HYGRO_MAX_OC: float = 1.9
@@ -102,7 +102,7 @@ LW_K_ABS_BC: float = 75.0
 LW_K_ABS_OC: float = 180.0
 
 # Biogenic VOC (isoprene + monoterpene) -> SOA yield (Guenther et al., 2012 MEGAN; Hallquist et al., 2009)
-BVOC_SOA_BASE_KGM2S: float = 7.0e-11  # Pre-industrial biogenic SOA source (~65-80 Tg SOA/yr; AeroCom Phase II)
+BVOC_SOA_BASE_KGM2S: float = 2.4e-10  # Pre-industrial biogenic SOA source (~65-80 Tg SOA/yr; AeroCom Phase II)
 
 
 @dataclass
@@ -168,9 +168,10 @@ def _get_arg00_mode_consts(dev: torch.device, dtype: torch.dtype, has_dust: bool
     hit = _ARG00_MODE_CONSTS_CACHE.get(key)
     if hit is not None:
         return hit
-    # (kappa, r_g [m], sigma_g, rho_p [kg m^-3])
+    # (kappa, r_g [m], sigma_g, rho_p [kg m^-3]): bimodal sea spray (film + jet), sulfate, organic carbon, black carbon
     specs = [
-        (1.10, 5.0e-7, 2.0, 2165.0),
+        (1.10, 0.95e-7, 1.6, 2165.0),
+        (1.10, 7.5e-7, 2.0, 2165.0),
         (0.65, 7.0e-8, 1.8, 1770.0),
         (0.16, 4.5e-8, 1.8, 1400.0),
         (0.10, 4.0e-8, 1.8, 1800.0),
@@ -297,8 +298,10 @@ def compute_arg00_ccn_m3(
     )
     w_t = torch.clamp(w_eff, min=0.05, max=20.0) if isinstance(w_eff, torch.Tensor) else torch.full_like(rho_d, max(float(w_eff), 0.05))
     f_phil = torch.clamp(f_bc_phil, 0.0, 1.0) if f_bc_phil is not None else 0.5
+    q_ss_pos = torch.clamp(q_ss, min=0.0)
     q_bc_eff = torch.clamp(q_bc, min=0.0) * f_phil
-    q_list = [q_ss, q_so4, q_oc, q_bc_eff]
+    # Bimodal sea-spray partitioning (Quinn et al., 2017; Grythe et al., 2014): 0.6% film-drop accumulation + 99.4% coarse jet-drop
+    q_list = [0.006 * q_ss_pos, 0.994 * q_ss_pos, q_so4, q_oc, q_bc_eff]
     has_dust = q_dust is not None
     if q_dust is not None:
         q_list.append(q_dust)
@@ -737,7 +740,7 @@ def step_natural_aerosols_column(
     pbl_w = (z_rel <= 1200.0).to(ccn_3d.dtype)
     ccn_pbl = (ccn_3d * pbl_w).sum(dim=0, keepdim=True) / torch.clamp(pbl_w.sum(dim=0, keepdim=True), min=1.0)
     ccn_loft = ccn_pbl * torch.exp(-torch.clamp(z_rel / 6500.0, min=0.0, max=20.0))
-    ccn_3d_eff = torch.clamp(torch.maximum(ccn_3d, ccn_loft) + 1.0e7, min=1.5e7, max=5.0e9)
+    ccn_3d_eff = torch.clamp(torch.maximum(ccn_3d, ccn_loft) + 6.0e6, min=1.2e7, max=5.0e9)
     aero.ccn_aero_3d_m3 = ccn_3d_eff
     aero.ccn_aero_m3 = ccn_3d_eff[0]
     aero.inp_bc_3d = torch.clamp(aero.q_bc * 5.0e8, min=0.0, max=2.0)

@@ -35,6 +35,7 @@ from aoba import microphysics as _mp
 from aoba.kernels import can_use_crm_metal, dispatch_microphysics_6class_metal
 from aoba.thermodynamics import (
     diagnose_pressure_temperature,
+    esat_liquid,
     liquid_fraction_condensate,
     qsat_mixed,
     qsat_mixed_val,
@@ -47,11 +48,11 @@ RHO_SNOW: float = 100.0
 RHO_GRAUPEL: float = 400.0
 Q_EPS: float = 1.0e-12
 # Scale-aware Boutle et al. (2014) / Morrison & Gettelman (2008) subgrid LWC-variance enhancement
-# for 6-class continuous exponential autoconversion: bridges 50 m LES (1350) -> 2 km CRM (~69900) -> 4 km CRM (~146800).
-KK00_6C_SCALE_EXP: float = 1.07
+# for 6-class continuous exponential autoconversion: bridges 50 m LES (1350) -> 2 km CRM (~7930) -> 4 km CRM (~11060).
+KK00_6C_SCALE_EXP: float = 0.48
 # Boutle et al. (2014, QJRMS, Eq. 11) / Morrison & Gettelman (2008) subgrid cloud-rain overlap
-# enhancement for KK00 warm-rain accretion: 1.0 at <=50 m LES -> ~3.46x at 2 km CRM -> ~4.90x at 4 km CRM.
-KK00_6C_ACCR_COEF: float = 1.6
+# enhancement for KK00 warm-rain accretion: 1.0 at <=50 m LES -> ~2.00x at 2 km CRM -> ~2.58x at 4 km CRM.
+KK00_6C_ACCR_COEF: float = 0.80
 KK00_6C_ACCR_EXP: float = 0.65
 
 
@@ -59,7 +60,7 @@ def compute_kk00_auto_coef_6c(dx_m: float = 4000.0) -> float:
     """Resolution-aware KK00 autoconversion prefactor for 6-class 2-moment microphysics.
 
     Scales smoothly from raw Khairoutdinov & Kogan (2000, Eq. 29) at 50 m LES (`1350`) to
-    Boutle et al. (2014) subgrid LWC-variance-enhanced cloud-resolving spacing (`~69900` at 2 km, `~146800` at 4 km).
+    Boutle et al. (2014) subgrid LWC-variance-enhanced cloud-resolving spacing (`~7930` at 2 km, `~11060` at 4 km).
     AOBA Formulation Eq. (5.13).
     """
     dx_eff = max(float(dx_m), _mp.KK00_DX_LES_M)
@@ -79,9 +80,9 @@ def compute_kk00_accr_enhance_6c(dx_m: float = 4000.0) -> float:
 
 
 def compute_subgrid_rh_halfwidth_6c(dx_m: float = 4000.0) -> float:
-    """Scale-aware Smith (1990) triangular-PDF subgrid RH half-width (0 at <=100 m LES, 0.135 base at >=2 km CRM)."""
+    """Scale-aware Smith (1990) triangular-PDF subgrid RH half-width (0 at <=100 m LES, 0.105 base at >=2 km CRM)."""
     f_gz = min(max((float(dx_m) - 100.0) / 1900.0, 0.0), 1.0)
-    return 0.135 * f_gz
+    return 0.105 * f_gz
 
 
 def _smith_qcond_and_deriv(
@@ -128,39 +129,65 @@ def _smith_qcond_and_deriv(
     return q_cond, dq_dqs
 
 
+def _qsat_liquid_only(temp: torch.Tensor, pres: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    ew = esat_liquid(temp)
+    den_w = torch.clamp(pres - ew, min=0.05 * pres)
+    qsw = C.EPS_WATER * ew / den_w
+    t_w = torch.clamp(temp, min=160.0)
+    dew_dT = ew * (17.67 * 243.50) / ((t_w - C.T_FREEZE + 243.50) ** 2)
+    dqsw_dT = C.EPS_WATER * pres * dew_dT / (den_w ** 2)
+    return qsw, dqsw_dT
+
+
 def _saturation_adjustment_smith1990(
     temp_init: torch.Tensor,
     pres: torch.Tensor,
     q_n: torch.Tensor,
     delta_rh: torch.Tensor,
+    *,
+    liquid_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Scale-aware mixed-phase Smith (1990) subgrid saturation adjustment conserving T_li and q_n."""
+    """Scale-aware Smith (1990) subgrid saturation adjustment conserving T_li and q_n."""
     qn_pos = torch.clamp(q_n, min=0.0)
     drh = torch.clamp(delta_rh, min=0.0, max=0.35)
     t_li = temp_init
 
-    qsat0 = qsat_mixed_val(t_li, pres)
+    if liquid_only:
+        qsat0, _ = _qsat_liquid_only(t_li, pres)
+    else:
+        qsat0 = qsat_mixed_val(t_li, pres)
     is_sat = qn_pos > (1.0 - drh) * qsat0
 
     temp = t_li.clone()
-    t_hi = t_li + (C.L_S0 / C.CP_D) * qn_pos
+    l_max = C.L_V0 if liquid_only else C.L_S0
+    t_hi = t_li + (l_max / C.CP_D) * qn_pos
     for _ in range(4):
-        qsat, dqsat = qsat_mixed(temp, pres)
+        if liquid_only:
+            qsat, dqsat = _qsat_liquid_only(temp, pres)
+            omega = torch.ones_like(temp)
+            l_eff = C.L_V0
+            dl_dT = torch.zeros_like(temp)
+        else:
+            qsat, dqsat = qsat_mixed(temp, pres)
+            omega = liquid_fraction_condensate(temp)
+            l_eff = omega * C.L_V0 + (1.0 - omega) * C.L_S0
+            in_ramp = ((temp > C.T_ICE_ALL) & (temp < C.T_LIQ_ALL)).to(temp.dtype)
+            dl_dT = in_ramp * (C.L_V0 - C.L_S0) / (C.T_LIQ_ALL - C.T_ICE_ALL)
         q_cond, dq_dqs = _smith_qcond_and_deriv(qn_pos, qsat, drh)
-        omega = liquid_fraction_condensate(temp)
-        l_eff = omega * C.L_V0 + (1.0 - omega) * C.L_S0
-        in_ramp = ((temp > C.T_ICE_ALL) & (temp < C.T_LIQ_ALL)).to(temp.dtype)
-        dl_dT = in_ramp * (C.L_V0 - C.L_S0) / (C.T_LIQ_ALL - C.T_ICE_ALL)
         res = temp - t_li - (l_eff / C.CP_D) * q_cond
         df = torch.clamp(1.0 - (l_eff / C.CP_D) * dq_dqs * dqsat - (dl_dT / C.CP_D) * q_cond, min=1.0)
         step = torch.clamp(res / df, min=-40.0, max=40.0)
         temp = torch.where(is_sat, torch.clamp(temp - step, min=t_li, max=t_hi), t_li)
 
-    qsat_f = qsat_mixed_val(temp, pres)
+    if liquid_only:
+        qsat_f, _ = _qsat_liquid_only(temp, pres)
+        omega_f = torch.ones_like(temp)
+    else:
+        qsat_f = qsat_mixed_val(temp, pres)
+        omega_f = liquid_fraction_condensate(temp)
     q_cond_f, _ = _smith_qcond_and_deriv(qn_pos, qsat_f, drh)
     q_cond_f = torch.where(is_sat, q_cond_f, torch.zeros_like(qn_pos))
     q_v = qn_pos - q_cond_f
-    omega_f = liquid_fraction_condensate(temp)
     q_c = omega_f * q_cond_f
     q_i = (1.0 - omega_f) * q_cond_f
     return temp, q_v, q_c, q_i
@@ -289,6 +316,15 @@ def step_microphysics_six_class_2m(
     pres, pi_ex, temp = diagnose_pressure_temperature(rho_d, theta_m, q_v)
     qc = torch.clamp(q_c, min=0.0)
     qi = torch.clamp(q_i, min=0.0)
+    pi_ex0_init = torch.clamp(pi_ex[0:1], min=0.005)
+    th_li0_mp = (temp[0:1] - (C.L_V0 * qc[0:1] + C.L_S0 * qi[0:1]) / C.CP_D) / pi_ex0_init
+    if nz >= 2:
+        pi_ex1_init = torch.clamp(pi_ex[1:2], min=0.005)
+        th_li1_mp = (temp[1:2] - (C.L_V0 * qc[1:2] + C.L_S0 * qi[1:2]) / C.CP_D) / pi_ex1_init
+        dz01_mp = torch.clamp(0.5 * (dz_4d[0:1] + dz_4d[1:2]), min=20.0)
+        grad_pbl0_mp = torch.clamp((th_li1_mp - th_li0_mp) / dz01_mp, min=0.0055)
+    else:
+        grad_pbl0_mp = torch.full_like(th_li0_mp, 0.0055)
     qr = torch.clamp(q_r, min=0.0)
     qs = torch.clamp(q_s, min=0.0)
     qg = torch.clamp(q_g, min=0.0)
@@ -345,9 +381,19 @@ def step_microphysics_six_class_2m(
     ns_cur = torch.clamp(n_s, min=0.0)
     ng_cur = torch.clamp(n_g, min=0.0)
 
-    # 2. Scale-aware warm-rain KK00 autoconversion & accretion (only autoconversion creates new raindrops)
+    # 2. Scale-aware warm-rain KK00 autoconversion & accretion (Liu-Daum droplet radius threshold + weak-updraft stratiform guard)
     nc_cm3 = torch.clamp(nc_cur * rho_d * 1.0e-6, min=10.0, max=800.0)
-    k_auto = kk00_coef * torch.pow(torch.clamp(qc, min=1.0e-9), 1.47) * torch.pow(nc_cm3, -1.79)
+    rv_um = 620.35 * torch.pow(torch.clamp(rho_d * qc, min=1.0e-12) / nc_cm3, 1.0 / 3.0)
+    f_r6_gate = 0.50 + 0.50 * torch.sigmoid(rv_um - 5.5)
+    if w_eff is not None:
+        w_t4 = torch.clamp(w_eff, min=0.05, max=20.0)
+        while w_t4.ndim < rho_d.ndim:
+            w_t4 = w_t4.unsqueeze(0)
+        f_up_kk = 0.20 + 0.80 * torch.sigmoid((w_t4 - 0.35) / 0.15)
+    else:
+        f_up_kk = 0.75
+    kk_eff = _mp.KK00_AUTO_COEF_LES + (kk00_coef - _mp.KK00_AUTO_COEF_LES) * f_up_kk
+    k_auto = kk_eff * f_r6_gate * torch.pow(torch.clamp(qc, min=1.0e-9), 1.47) * torch.pow(nc_cm3, -1.79)
     k_accr = (_mp.E_RC * accr_enhance * 67.0) * torch.pow(torch.clamp(qr, min=0.0), 1.15) * torch.pow(torch.clamp(qc, min=1.0e-9), 0.15)
     f_c2r = -torch.expm1(-torch.clamp((k_auto + k_accr) * dt, max=10.0))
     dq_c2r = torch.where(qc > 1.0e-6, f_c2r * qc, torch.zeros_like(qc))
@@ -359,7 +405,7 @@ def step_microphysics_six_class_2m(
 
     # 3a. Ice crystal aggregation (q_i -> q_s)
     k_agg = _mp.RATE_ICE_AGGREG * torch.exp(torch.clamp(0.025 * (temp - C.T_FREEZE), min=-3.0, max=0.0))
-    qi_exc = torch.clamp(qi - _mp.QI_AGGREG_THRESH, min=0.0)
+    qi_exc = torch.clamp(qi - max(_mp.QI_AGGREG_THRESH, 1.8e-5), min=0.0)
     dq_i2s = (-torch.expm1(-torch.clamp(k_agg * dt, max=5.0))) * qi_exc
     ni_cur = torch.where(qi > 1.0e-9, ni_cur * torch.clamp(1.0 - dq_i2s / torch.clamp(qi, min=1.0e-12), 0.0, 1.0), torch.zeros_like(ni_cur))
     qi = qi - dq_i2s
@@ -419,11 +465,12 @@ def step_microphysics_six_class_2m(
     q_sat_i = torch.clamp(C.EPS_WATER * e_sat_i / torch.clamp(pres - e_sat_i, min=100.0), min=1.0e-6, max=0.15)
     wb_dep_den = 1.0 + (C.L_S0 * C.L_S0 * q_sat_i) / (C.CP_D * C.R_V * (t_wb_safe * t_wb_safe))
 
-    # 3f. Wegener-Bergeron-Findeisen (WBF) vapor deposition onto cloud ice (T < T_FREEZE, q_v > q_sat,i)
+    # 3f. Capacitance-aware 2-moment WBF vapor deposition onto cloud ice (T < T_FREEZE, q_v > q_sat,i)
     sup_i = torch.clamp(qv - q_sat_i, min=0.0)
+    ni_m3 = torch.clamp(ni_cur * rho_d, min=10.0, max=2.0e6)
     k_wbf = torch.where(
         (temp < C.T_FREEZE) & (qi > 1.0e-8) & (sup_i > 0.0),
-        0.020 * torch.pow(torch.clamp(qi, min=1.0e-8), 0.33333334) * (sup_i / q_sat_i),
+        2.2e-5 * torch.pow(ni_m3, 0.66666667) * torch.pow(torch.clamp(qi * rho_d, min=1.0e-9), 0.33333334) * (sup_i / q_sat_i),
         torch.zeros_like(qi),
     )
     dq_wbf = (-torch.expm1(-torch.clamp(k_wbf * dt, max=5.0))) * (sup_i / wb_dep_den)
@@ -479,8 +526,8 @@ def step_microphysics_six_class_2m(
         qg_eff = torch.maximum(qg_k, fq_g / (rd_sk * 3.0))
 
         t_k = temp_mid[k]
-        f_habit = 0.40 + 0.60 * torch.sigmoid((t_k - 243.15) / 7.0)
-        vi_scale = max(float(_mp.VT_CLOUD_ICE) / 0.22, 0.1) * f_habit
+        f_habit = 0.75 + 0.25 * torch.sigmoid((t_k - 243.15) / 7.0)
+        vi_scale = max(float(_mp.VT_CLOUD_ICE) / 0.35, 0.20) * f_habit
         vr_scale = (float(_mp.A_FALL_RAIN) / 842.0) * ((1000.0 / max(float(_mp.RHO_RAIN), 100.0)) ** 0.14)
         vs_scale = (float(_mp.A_FALL_SNOW) / 4.84) * ((100.0 / max(float(_mp.RHO_SNOW), 20.0)) ** 0.10)
         vg_scale = (float(_mp.A_FALL_GRAUPEL) / 94.5) * ((400.0 / max(float(_mp.RHO_GRAUPEL), 50.0)) ** 0.18)
@@ -657,14 +704,77 @@ def step_microphysics_six_class_2m(
     # 6. Final mixed-phase saturation adjustment (with scale-aware lower-tropospheric Smith 1990 subgrid condensation)
     t_li_final = temp_mid - (C.L_V0 * qc + C.L_S0 * qi) / C.CP_D
     qn_final = torch.clamp(qv + qc + qi, min=0.0)
-    qsat_chk = qsat_mixed_val(temp_mid, pres)
-    k_aloft = torch.ones((nz, 1, 1, 1), device=rho_d.device, dtype=dtype)
-    k_aloft[0] = 0.0
+    warm_hom = temp_mid > 235.15
+    qsat_liq_chk, _ = _qsat_liquid_only(temp_mid, pres)
+    qsat_chk = torch.where(warm_hom, qsat_liq_chk, qsat_mixed_val(temp_mid, pres))
+    pi_ex0 = torch.clamp(pi_ex[0:1], min=0.005)
+    dex_mp = torch.clamp(pi_ex0 - pi_ex, min=0.0)
+    f_lcl_mp = torch.clamp((dex_mp - 0.0025 * pi_ex0) / (0.0055 * pi_ex0), min=0.0, max=1.0)
+    f_lcl_mp = f_lcl_mp.clone()
+    f_lcl_mp[0] = 0.0
     f_p_sub = torch.clamp((pres - 55000.0) / 25000.0, 0.0, 1.0)
     th_li_final = t_li_final / torch.clamp(pi_ex, min=0.005)
+    if nz > 1:
+        dz_mid_abv = torch.clamp(0.5 * (dz_4d[1:] + dz_4d[:-1]), min=20.0)
+        grad_th_abv = torch.cat(
+            [torch.clamp(th_li_final[1:] - th_li_final[:-1], min=0.0) / dz_mid_abv, torch.zeros_like(th_li_final[-1:])],
+            dim=0,
+        )
+    else:
+        grad_th_abv = torch.zeros_like(th_li_final)
+    f_inv_sub = 1.0 + 10.0 * torch.clamp(grad_th_abv - 0.015, min=0.0, max=0.030)
     f_cold_sub = torch.clamp((t_li_final - 243.15) / 15.0, 0.50, 1.0)
     f_th_sub = torch.clamp((306.0 - th_li_final) / 14.0, 0.25, 1.00) * f_cold_sub
-    drh_4d = float(subgrid_drh) * k_aloft * f_p_sub * f_th_sub
+    drh_base = torch.clamp(float(subgrid_drh) * f_lcl_mp * f_p_sub * f_th_sub * f_inv_sub, max=0.20)
+    f_scale_mp = min(max(float(subgrid_drh) / 0.105, 0.0), 1.5)
+    if nz >= 3 and f_scale_mp > 0.0:
+        rh_chk = torch.clamp(qn_final / torch.clamp(qsat_chk, min=1.0e-7), min=0.0, max=1.5)
+        in_mft_mp = (pi_ex <= 0.905 * pi_ex0) & (pi_ex >= 0.815 * pi_ex0)
+        w_mft_mp = torch.where(in_mft_mp, m_k, torch.zeros_like(m_k))
+        mft_num_s = torch.flip(torch.cumsum(torch.flip(w_mft_mp * rh_chk, dims=[0]), dim=0), dims=[0])
+        mft_den_s = torch.flip(torch.cumsum(torch.flip(w_mft_mp, dims=[0]), dim=0), dims=[0])
+        rh_mft_s = mft_num_s / torch.clamp(mft_den_s, min=1.0e-6)
+        w_dry_mp = torch.where(
+            mft_den_s > 1.0e-5,
+            torch.clamp((0.58 - rh_mft_s) / 0.24, min=0.0, max=1.0),
+            torch.zeros_like(rh_mft_s),
+        )
+        in_700_mp = (pi_ex <= 0.915 * pi_ex0) & (pi_ex >= 0.885 * pi_ex0)
+        w_700_mp = torch.where(in_700_mp, m_k, torch.zeros_like(m_k))
+        th700_num_s = torch.flip(torch.cumsum(torch.flip(w_700_mp * th_li_final, dims=[0]), dim=0), dims=[0])
+        th700_den_s = torch.flip(torch.cumsum(torch.flip(w_700_mp, dims=[0]), dim=0), dims=[0])
+        lts_s = (th700_num_s / torch.clamp(th700_den_s, min=1.0e-6)) - th_li0_mp
+        w_lts_mp = torch.where(
+            th700_den_s > 1.0e-5,
+            torch.clamp((lts_s - 10.5) / 4.5, min=0.0, max=1.0),
+            torch.zeros_like(lts_s),
+        )
+        w_sc_mp = is_ocn * f_scale_mp * w_dry_mp * w_lts_mp
+        k_mp = torch.arange(nz, device=rho_d.device).view(nz, 1, 1, 1)
+        valid_mp = (k_mp >= 1) & (k_mp < (nz - 1))
+        wz_mp = torch.where(
+            valid_mp,
+            torch.clamp((dex_mp - 0.0035 * pi_ex0) / (0.0045 * pi_ex0), min=0.0, max=1.0)
+            * torch.clamp((0.056 * pi_ex0 - dex_mp) / (0.014 * pi_ex0), min=0.0, max=1.0),
+            torch.zeros_like(dex_mp),
+        )
+        dz_cap_mp = torch.where(
+            dex_mp <= 0.060 * pi_ex0,
+            torch.clamp(dz_4d.expand_as(dex_mp), min=0.0, max=2000.0),
+            torch.zeros_like(dex_mp),
+        )
+        z_cap_mp = torch.clamp(torch.cumsum(dz_cap_mp, dim=0) - dz_cap_mp, min=0.0, max=14000.0)
+        stab_abv_mp = torch.clamp(grad_th_abv - grad_pbl0_mp, min=0.0)
+        suf_cap_mp = torch.flip(
+            torch.cummax(torch.flip((wz_mp * stab_abv_mp) * torch.exp(-z_cap_mp / 450.0), dims=[0]), dim=0).values,
+            dims=[0],
+        )
+        cap_here_mp = torch.where(valid_mp, suf_cap_mp * torch.exp(z_cap_mp / 450.0), torch.zeros_like(dex_mp))
+        w_warm_mp = torch.clamp((t_li_final - 276.0) / 9.0, min=0.0, max=1.0)
+        drh_sc = wz_mp * w_warm_mp * w_sc_mp * torch.clamp(55.0 * torch.clamp(cap_here_mp - 0.0020, min=0.0), max=0.26)
+        drh_4d = torch.clamp(drh_base + drh_sc, max=0.34)
+    else:
+        drh_4d = drh_base
     need_adj = (
         (qc > 0.0)
         | (qi > 0.0)
@@ -673,7 +783,37 @@ def step_microphysics_six_class_2m(
         | ((qv - qv_pos0).abs() > 1.0e-12)
     )
     qc_pre_sa = qc
-    temp_sa, qv_sa, qc_sa, qi_sa = _saturation_adjustment_smith1990(t_li_final, pres, qn_final, drh_4d)
+
+    # Warm-regime branch (T > 235.15 K): hold prognostic qi fixed, run pure liquid adjustment on qv + qc
+    t_l_final = temp_mid - (C.L_V0 * qc) / C.CP_D
+    qn_liq = torch.clamp(qv + qc, min=0.0)
+    temp_sa_l, qv_sa_l, qc_sa_l, _ = _saturation_adjustment_smith1990(
+        t_l_final, pres, qn_liq, drh_4d, liquid_only=True
+    )
+    t_wb_sa = torch.clamp(temp_sa_l, min=150.0)
+    e_sat_i_sa = C.E_TRIPLE * torch.exp(torch.clamp(21.875 * (temp_sa_l - C.T_FREEZE) / torch.clamp(temp_sa_l - 7.66, min=20.0), min=-35.0, max=15.0))
+    q_sat_i_sa = torch.clamp(C.EPS_WATER * e_sat_i_sa / torch.clamp(pres - e_sat_i_sa, min=100.0), min=1.0e-6, max=0.15)
+    q_sub_tgt = (1.0 - drh_4d) * q_sat_i_sa
+    wb_den_sa = 1.0 + (C.L_S0 * C.L_S0 * q_sat_i_sa) / (C.CP_D * C.R_V * (t_wb_sa * t_wb_sa))
+    dq_sub_i = torch.where(
+        (qc_sa_l <= 1.0e-12) & (qi > 0.0) & (qv_sa_l < q_sub_tgt),
+        torch.minimum(qi, torch.clamp((q_sub_tgt - qv_sa_l) / wb_den_sa, min=0.0)),
+        torch.zeros_like(qi),
+    )
+    qi_sa_l = qi - dq_sub_i
+    qv_sa_l = qv_sa_l + dq_sub_i
+    temp_sa_l = temp_sa_l - (C.L_S0 / C.CP_D) * dq_sub_i
+
+    # Cold-regime branch (T <= 235.15 K): homogeneous freezing mixed/ice adjustment
+    temp_sa_m, qv_sa_m, qc_sa_m, qi_sa_m = _saturation_adjustment_smith1990(
+        t_li_final, pres, qn_final, drh_4d, liquid_only=False
+    )
+
+    temp_sa = torch.where(warm_hom, temp_sa_l, temp_sa_m)
+    qv_sa = torch.where(warm_hom, qv_sa_l, qv_sa_m)
+    qc_sa = torch.where(warm_hom, qc_sa_l, qc_sa_m)
+    qi_sa = torch.where(warm_hom, qi_sa_l, qi_sa_m)
+
     temp_new = torch.clamp(torch.where(need_adj, temp_sa, temp_mid), min=120.0, max=500.0)
     qv = torch.where(need_adj, qv_sa, qv)
     qc = torch.where(need_adj, qc_sa, qc)

@@ -1558,10 +1558,17 @@ inline void esm_sat_adj(
 
 inline void esm_sat_adj_subgrid(
     float t_li, float pres, float qn, float delta_rh, float t_frz, float t_ice, float eps_w, float lv0, float ls0, float cpd,
+    bool liquid_only,
     thread float& T_out, thread float& qv_out, thread float& qc_out, thread float& qi_out
 ) {
+    float t_liq = t_frz + 0.01f;
     float qsat0, dq0;
-    esm_qsat_mix(t_li, pres, t_frz, t_ice, eps_w, qsat0, dq0);
+    if (liquid_only) {
+        float ew0 = 611.2f * exp(clamp(17.67f * (t_li - t_frz) / max(t_li - 29.65f, 20.0f), -30.0f, 15.0f));
+        qsat0 = eps_w * ew0 / max(pres - ew0, 0.05f * pres);
+    } else {
+        esm_qsat_mix(t_li, pres, t_frz, t_ice, eps_w, qsat0, dq0);
+    }
     if (qn <= (1.0f - delta_rh) * qsat0) {
         T_out = t_li;
         qv_out = qn;
@@ -1570,12 +1577,20 @@ inline void esm_sat_adj_subgrid(
         return;
     }
     bool has_pdf = delta_rh > 1.0e-6f;
-    float t_liq = t_frz + 0.01f;
     float T = t_li;
-    float t_hi = t_li + (ls0 / cpd) * qn;
+    float t_hi = t_li + ((liquid_only ? lv0 : ls0) / cpd) * qn;
     for (int it = 0; it < 4; ++it) {
         float qsat, dqsat;
-        esm_qsat_mix(T, pres, t_frz, t_ice, eps_w, qsat, dqsat);
+        if (liquid_only) {
+            float ew = 611.2f * exp(clamp(17.67f * (T - t_frz) / max(T - 29.65f, 20.0f), -30.0f, 15.0f));
+            float den_w = max(pres - ew, 0.05f * pres);
+            qsat = eps_w * ew / den_w;
+            float t_w = max(T, 160.0f);
+            float dew = ew * (17.67f * 243.50f) / ((t_w - t_frz + 243.50f) * (t_w - t_frz + 243.50f));
+            dqsat = eps_w * pres * dew / (den_w * den_w);
+        } else {
+            esm_qsat_mix(T, pres, t_frz, t_ice, eps_w, qsat, dqsat);
+        }
         float s = qn - qsat;
         float q_cond = 0.0f;
         float dq_dqs = 0.0f;
@@ -1606,15 +1621,20 @@ inline void esm_sat_adj_subgrid(
             q_cond = max(s, 0.0f);
             dq_dqs = (s > 0.0f) ? -1.0f : 0.0f;
         }
-        float om = clamp((T - t_ice) / max(t_liq - t_ice, 1.0f), 0.0f, 1.0f);
+        float om = liquid_only ? 1.0f : clamp((T - t_ice) / max(t_liq - t_ice, 1.0f), 0.0f, 1.0f);
         float leff = om * lv0 + (1.0f - om) * ls0;
         float res = T - t_li - (leff / cpd) * q_cond;
-        float dl = (T > t_ice && T < t_liq) ? ((lv0 - ls0) / max(t_liq - t_ice, 1.0f)) : 0.0f;
+        float dl = (!liquid_only && T > t_ice && T < t_liq) ? ((lv0 - ls0) / max(t_liq - t_ice, 1.0f)) : 0.0f;
         float df = max(1.0f - (leff / cpd) * dq_dqs * dqsat - (dl / cpd) * q_cond, 1.0f);
         T = clamp(T - clamp(res / df, -40.0f, 40.0f), t_li, t_hi);
     }
     float qsat_f, dqf;
-    esm_qsat_mix(T, pres, t_frz, t_ice, eps_w, qsat_f, dqf);
+    if (liquid_only) {
+        float ewf = 611.2f * exp(clamp(17.67f * (T - t_frz) / max(T - 29.65f, 20.0f), -30.0f, 15.0f));
+        qsat_f = eps_w * ewf / max(pres - ewf, 0.05f * pres);
+    } else {
+        esm_qsat_mix(T, pres, t_frz, t_ice, eps_w, qsat_f, dqf);
+    }
     float s_f = qn - qsat_f;
     float qcond = 0.0f;
     if (has_pdf) {
@@ -1635,7 +1655,7 @@ inline void esm_sat_adj_subgrid(
     } else {
         qcond = max(s_f, 0.0f);
     }
-    float om_f = clamp((T - t_ice) / max(t_liq - t_ice, 1.0f), 0.0f, 1.0f);
+    float om_f = liquid_only ? 1.0f : clamp((T - t_ice) / max(t_liq - t_ice, 1.0f), 0.0f, 1.0f);
     T_out = T;
     qv_out = qn - qcond;
     qc_out = om_f * qcond;
@@ -1714,7 +1734,7 @@ kernel void microphysics_6class_col(
     float E_RC_VAL  = f_p4.z;
     float E_SC_VAL  = f_p4.w;
     float E_GC_VAL  = f_p5.x;
-    float VI_SCALE  = max(f_p5.y / 0.22f, 0.1f);
+    float VI_SCALE  = max(f_p5.y / 0.35f, 0.20f);
     float E_TRIPLE  = (f_p5.z > 0.0f) ? f_p5.z : 611.2f;
     float T00_PREC  = (f_p5.w > 100.0f) ? f_p5.w : 268.16f;
     float VR_SCALE  = (f_p6.x > 0.0f) ? f_p6.x : 1.0f;
@@ -1738,6 +1758,32 @@ kernel void microphysics_6class_col(
     float fq_r = 0.0f, fn_r = 0.0f;
     float fq_s = 0.0f, fn_s = 0.0f;
     float fq_g = 0.0f, fn_g = 0.0f;
+    float th_li_above = 0.0f;
+    float dz_above = 0.0f;
+    float arg0 = max(R_D * rho_d[col] * theta_m[col] / P_REF, 1.0e-8f);
+    float pi_ex0 = max(pow(arg0, R_OVER_CV), 0.005f);
+    float qv0_mp = max(q_v[col], 0.0f);
+    float qc0_mp = max(q_c[col], 0.0f);
+    float qi0_mp = max(q_i[col], 0.0f);
+    float temp0_mp = pi_ex0 * (theta_m[col] / (1.0f + RV_OVER_RD * qv0_mp));
+    float th_li0_mp = (temp0_mp - (L_V0 * qc0_mp + L_S0 * qi0_mp) / CP_D) / pi_ex0;
+    float grad_pbl0_mp = 0.0055f;
+    if (nz >= 2u) {
+        uint idx1_mp = M + col;
+        float arg1_mp = max(R_D * rho_d[idx1_mp] * theta_m[idx1_mp] / P_REF, 1.0e-8f);
+        float pi_ex1_mp = max(pow(arg1_mp, R_OVER_CV), 0.005f);
+        float qv1_mp = max(q_v[idx1_mp], 0.0f);
+        float qc1_mp = max(q_c[idx1_mp], 0.0f);
+        float qi1_mp = max(q_i[idx1_mp], 0.0f);
+        float temp1_mp = pi_ex1_mp * (theta_m[idx1_mp] / (1.0f + RV_OVER_RD * qv1_mp));
+        float th_li1_mp = (temp1_mp - (L_V0 * qc1_mp + L_S0 * qi1_mp) / CP_D) / pi_ex1_mp;
+        float dz01_mp = max(0.5f * (dz_c[dz_col] + dz_c[dz_stride + dz_col]), 20.0f);
+        grad_pbl0_mp = max((th_li1_mp - th_li0_mp) / dz01_mp, 0.0055f);
+    }
+    float mft_num_mp = 0.0f, mft_den_mp = 0.0f;
+    float th700_num_mp = 0.0f, th700_den_mp = 0.0f;
+    float cap_mp = 0.0f;
+    float f_scale_mp = clamp(SUBGRID_DRH / 0.105f, 0.0f, 1.5f);
 
     for (int ik = int(nz) - 1; ik >= 0; --ik) {
         uint k = uint(ik);
@@ -1797,10 +1843,15 @@ kernel void microphysics_6class_col(
         float ns_cur = max(n_s[idx], 0.0f);
         float ng_cur = max(n_g[idx], 0.0f);
 
-        // 2. Warm-rain KK00 autoconversion & accretion (only autoconversion creates raindrops)
+        // 2. Warm-rain KK00 autoconversion & accretion (Liu-Daum droplet radius threshold + weak-updraft stratiform guard)
         if (qc > 1.0e-6f) {
             float nc_cm3 = clamp(nc_cur * rd * 1.0e-6f, 10.0f, 800.0f);
-            float k_auto = KK00_AUTO * pow(max(qc, 1.0e-9f), 1.47f) * pow(nc_cm3, -1.79f);
+            float rv_um = 620.35f * pow(max(rd * qc, 1.0e-12f) / nc_cm3, 1.0f / 3.0f);
+            float f_r6_gate = 0.50f + 0.50f / (1.0f + exp(clamp(5.5f - rv_um, -20.0f, 20.0f)));
+            float w_val = has_weff ? clamp(w_eff_s[idx], 0.05f, 20.0f) : 0.35f;
+            float f_up_kk = has_weff ? (0.20f + 0.80f / (1.0f + exp(clamp((0.35f - w_val) / 0.15f, -20.0f, 20.0f)))) : 0.75f;
+            float kk_eff = 1350.0f + (KK00_AUTO - 1350.0f) * f_up_kk;
+            float k_auto = kk_eff * f_r6_gate * pow(max(qc, 1.0e-9f), 1.47f) * pow(nc_cm3, -1.79f);
             float k_accr = (E_RC_VAL * 67.0f) * pow(qr, 1.15f) * pow(max(qc, 1.0e-9f), 0.15f);
             float dq_c2r = (-esm_expm1(-min((k_auto + k_accr) * dt, 10.0f))) * qc;
             float dq_auto_only = dq_c2r * (k_auto / max(k_auto + k_accr, 1.0e-12f));
@@ -1811,9 +1862,10 @@ kernel void microphysics_6class_col(
         }
 
         // 3a. Ice crystal aggregation (q_i -> q_s)
-        if (qi > QI_AGG_TH) {
+        float qi_agg_eff = max(QI_AGG_TH, 1.8e-5f);
+        if (qi > qi_agg_eff) {
             float k_agg = RATE_AGG * exp(clamp(0.025f * (temp - T_FREEZE), -3.0f, 0.0f));
-            float dq_i2s = (-esm_expm1(-min(k_agg * dt, 5.0f))) * (qi - QI_AGG_TH);
+            float dq_i2s = (-esm_expm1(-min(k_agg * dt, 5.0f))) * (qi - qi_agg_eff);
             ni_cur *= clamp(1.0f - dq_i2s / max(qi, 1.0e-12f), 0.0f, 1.0f);
             qi -= dq_i2s;
             qs += dq_i2s;
@@ -1875,10 +1927,11 @@ kernel void microphysics_6class_col(
         float q_sat_i = clamp(EPS_W * e_sat_i / max(pres - e_sat_i, 100.0f), 1.0e-6f, 0.15f);
         float wb_den_i = 1.0f + (L_S0 * L_S0 * q_sat_i) / (CP_D * R_V * t_wb * t_wb);
 
-        // 3f. WBF ice vapor deposition
+        // 3f. Capacitance-aware 2-moment WBF ice vapor deposition
         if (temp < T_FREEZE && qi > 1.0e-8f && qv > q_sat_i) {
             float sup_i = qv - q_sat_i;
-            float k_wbf = 0.020f * pow(max(qi, 1.0e-8f), 0.33333334f) * (sup_i / max(q_sat_i, 1.0e-6f));
+            float ni_m3 = clamp(ni_cur * rd, 10.0f, 2.0e6f);
+            float k_wbf = 2.2e-5f * pow(ni_m3, 0.66666667f) * pow(max(qi * rd, 1.0e-9f), 0.33333334f) * (sup_i / max(q_sat_i, 1.0e-6f));
             float dq_wbf = (-esm_expm1(-min(k_wbf * dt, 5.0f))) * (sup_i / wb_den_i);
             qv -= dq_wbf;
             qi += dq_wbf;
@@ -1894,7 +1947,7 @@ kernel void microphysics_6class_col(
         float qg_eff = max(qg, fq_g / (rd_safe * 3.0f));
 
         float rho_fac = sqrt(clamp(1.2f / rd_safe, 0.5f, 6.0f));
-        float f_habit = 0.40f + 0.60f / (1.0f + exp(clamp((243.15f - temp_mid) / 7.0f, -20.0f, 20.0f)));
+        float f_habit = 0.75f + 0.25f / (1.0f + exp(clamp((243.15f - temp_mid) / 7.0f, -20.0f, 20.0f)));
         float vi_sc_eff = VI_SCALE * f_habit;
         float vi = clamp((0.08f + 0.24f * pow(max(qi_eff / 1.0e-4f, 0.0f), 0.25f)) * vi_sc_eff, 0.06f * vi_sc_eff, 0.45f * vi_sc_eff);
         float vr = clamp(6.5f * VR_SCALE * pow(max(rd * qr_eff * 1.0e3f, 1.0e-6f), 0.14f) * rho_fac, 1.0f * VR_SCALE, 9.5f * VR_SCALE);
@@ -2027,24 +2080,89 @@ kernel void microphysics_6class_col(
             }
         }
 
-        // 6. Final mixed-phase saturation adjustment (with scale-aware Smith 1990 lower-tropospheric subgrid condensation)
+        // 6. Final saturation adjustment: preserve prognostic supercooled liquid above T_HOM = 235.15 K
+        // while keeping Smith (1990) lower-tropospheric subgrid condensation
         float t_li_f = temp_mid - (L_V0 * qc + L_S0 * qi_new) / CP_D;
         float th_li_f = t_li_f / max(pi_ex, 0.005f);
+        float dz_mid_abv = max(0.5f * (dz_above + dzk), 20.0f);
+        float grad_th_abv = (k + 1u < nz) ? (max(th_li_above - th_li_f, 0.0f) / dz_mid_abv) : 0.0f;
+        th_li_above = th_li_f;
+        dz_above = dzk;
+        bool warm_hom = (temp_mid > 235.15f);
+        float qsat_chk, dqc;
+        if (warm_hom) {
+            float ew_c = 611.2f * exp(clamp(17.67f * (temp_mid - T_FREEZE) / max(temp_mid - 29.65f, 20.0f), -30.0f, 15.0f));
+            qsat_chk = EPS_W * ew_c / max(pres - ew_c, 0.05f * pres);
+        } else {
+            esm_qsat_mix(temp_mid, pres, T_FREEZE, T_ICE_ALL, EPS_W, qsat_chk, dqc);
+        }
+        float f_inv_sub = 1.0f + 10.0f * clamp(grad_th_abv - 0.015f, 0.0f, 0.030f);
         float f_p_sub = clamp((pres - 55000.0f) / 25000.0f, 0.0f, 1.0f);
         float f_cold_sub = clamp((t_li_f - 243.15f) / 15.0f, 0.50f, 1.0f);
         float f_th_sub = clamp((306.0f - th_li_f) / 14.0f, 0.25f, 1.00f) * f_cold_sub;
-        float drh_k = (k > 0u) ? (SUBGRID_DRH * f_p_sub * f_th_sub) : 0.0f;
-        float qsat_chk, dqc;
-        esm_qsat_mix(temp_mid, pres, T_FREEZE, T_ICE_ALL, EPS_W, qsat_chk, dqc);
+        float dex_mp = max(pi_ex0 - pi_ex, 0.0f);
+        float f_lcl_mp = (k > 0u) ? clamp((dex_mp - 0.0025f * pi_ex0) / (0.0055f * pi_ex0), 0.0f, 1.0f) : 0.0f;
+        float drh_k = min(SUBGRID_DRH * f_lcl_mp * f_p_sub * f_th_sub * f_inv_sub, 0.20f);
+        if (nz >= 3u && f_scale_mp > 0.0f) {
+            float qn_chk_k = max(qv + qc + qi_new, 0.0f);
+            float rh_chk_k = clamp(qn_chk_k / max(qsat_chk, 1.0e-7f), 0.0f, 1.5f);
+            if (pi_ex <= 0.905f * pi_ex0 && pi_ex >= 0.815f * pi_ex0) {
+                mft_num_mp += mk * rh_chk_k;
+                mft_den_mp += mk;
+            }
+            if (pi_ex <= 0.915f * pi_ex0 && pi_ex >= 0.885f * pi_ex0) {
+                th700_num_mp += mk * th_li_f;
+                th700_den_mp += mk;
+            }
+            float wz_mp = (k > 0u && k + 1u < nz)
+                        ? (clamp((dex_mp - 0.0035f * pi_ex0) / (0.0045f * pi_ex0), 0.0f, 1.0f)
+                         * clamp((0.056f * pi_ex0 - dex_mp) / (0.014f * pi_ex0), 0.0f, 1.0f))
+                        : 0.0f;
+            float dz_cap_mp = (dex_mp <= 0.060f * pi_ex0) ? clamp(dzk, 0.0f, 2000.0f) : 0.0f;
+            float stab_abv_mp = max(grad_th_abv - grad_pbl0_mp, 0.0f);
+            cap_mp = max(wz_mp * stab_abv_mp, cap_mp * exp(-dz_cap_mp / 450.0f));
+            if (wz_mp > 0.0f) {
+                float w_dry_mp = (mft_den_mp > 1.0e-5f) ? clamp((0.58f - (mft_num_mp / max(mft_den_mp, 1.0e-6f))) / 0.24f, 0.0f, 1.0f) : 0.0f;
+                float lts_mp = (th700_num_mp / max(th700_den_mp, 1.0e-6f)) - th_li0_mp;
+                float w_lts_mp = (th700_den_mp > 1.0e-5f) ? clamp((lts_mp - 10.5f) / 4.5f, 0.0f, 1.0f) : 0.0f;
+                float w_sc_mp = is_ocn * f_scale_mp * w_dry_mp * w_lts_mp;
+                float w_warm_mp = clamp((t_li_f - 276.0f) * (1.0f / 9.0f), 0.0f, 1.0f);
+                float drh_sc_k = wz_mp * w_warm_mp * w_sc_mp * min(0.26f, 55.0f * max(cap_mp - 0.0020f, 0.0f));
+                drh_k = min(drh_k + drh_sc_k, 0.34f);
+            }
+        }
         bool need_adj = (qc > 0.0f) || (qi_new > 0.0f) || (qv > (1.0f - drh_k) * qsat_chk)
                      || (fabs(temp_mid - temp) > 0.0f) || (fabs(qv - qv_in) > 1.0e-12f);
         float qv_out_v = qv, qc_out_v = qc, qi_out_v = qi_new;
         if (need_adj) {
-            float qn_f = max(qv + qc + qi_new, 0.0f);
-            float t_sa;
-            esm_sat_adj_subgrid(t_li_f, pres, qn_f, drh_k, T_FREEZE, T_ICE_ALL, EPS_W, L_V0, L_S0, CP_D, t_sa, qv_out_v, qc_out_v, qi_out_v);
-            float temp_new = clamp(t_sa, 120.0f, 500.0f);
-            theta_m[idx] = clamp((temp_new / max(pi_ex, 0.005f)) * (1.0f + RV_OVER_RD * qv_out_v), 150.0f, 50000.0f);
+            if (warm_hom) {
+                float t_l_f = temp_mid - (L_V0 * qc) / CP_D;
+                float qn_liq = max(qv + qc, 0.0f);
+                float t_sa, qi_dummy;
+                esm_sat_adj_subgrid(t_l_f, pres, qn_liq, drh_k, T_FREEZE, T_ICE_ALL, EPS_W, L_V0, L_S0, CP_D, true, t_sa, qv_out_v, qc_out_v, qi_dummy);
+                qi_out_v = qi_new;
+                if (qc_out_v <= 1.0e-12f && qi_out_v > 0.0f) {
+                    float t_wb_sa = max(t_sa, 150.0f);
+                    float e_sat_i_sa = E_TRIPLE * exp(clamp(21.875f * (t_sa - T_FREEZE) / max(t_sa - 7.66f, 20.0f), -35.0f, 15.0f));
+                    float q_sat_i_sa = clamp(EPS_W * e_sat_i_sa / max(pres - e_sat_i_sa, 100.0f), 1.0e-6f, 0.15f);
+                    float q_sub_tgt = (1.0f - drh_k) * q_sat_i_sa;
+                    if (qv_out_v < q_sub_tgt) {
+                        float wb_den_sa = 1.0f + (L_S0 * L_S0 * q_sat_i_sa) / (CP_D * R_V * t_wb_sa * t_wb_sa);
+                        float dq_sub_i = min(qi_out_v, (q_sub_tgt - qv_out_v) / wb_den_sa);
+                        qi_out_v -= dq_sub_i;
+                        qv_out_v += dq_sub_i;
+                        t_sa -= (L_S0 / CP_D) * dq_sub_i;
+                    }
+                }
+                float temp_new = clamp(t_sa, 120.0f, 500.0f);
+                theta_m[idx] = clamp((temp_new / max(pi_ex, 0.005f)) * (1.0f + RV_OVER_RD * qv_out_v), 150.0f, 50000.0f);
+            } else {
+                float qn_f = max(qv + qc + qi_new, 0.0f);
+                float t_sa;
+                esm_sat_adj_subgrid(t_li_f, pres, qn_f, drh_k, T_FREEZE, T_ICE_ALL, EPS_W, L_V0, L_S0, CP_D, false, t_sa, qv_out_v, qc_out_v, qi_out_v);
+                float temp_new = clamp(t_sa, 120.0f, 500.0f);
+                theta_m[idx] = clamp((temp_new / max(pi_ex, 0.005f)) * (1.0f + RV_OVER_RD * qv_out_v), 150.0f, 50000.0f);
+            }
         }
 
         // Activate newly condensed cloud droplets proportionally onto n_c (AOBA Eq. 5.15a)
@@ -2230,7 +2348,7 @@ kernel void ozone_chem_col(
         float s_o3 = n_o3_abv[k] * amf;
 
         float j_o2 = UV_SCALE * is_day * (
-            1.55e-9f * exp(-min(5.0e-24f * s_o2 + 7.5e-19f * s_o3, 60.0f))
+            8.2e-10f * exp(-min(6.2e-24f * s_o2 + 9.0e-19f * s_o3, 60.0f))
           + 4.2e-10f * exp(-min(2.5e-22f * s_o2 + 4.5e-19f * s_o3, 60.0f))
         );
         float j_o3 = is_day * (
@@ -2257,7 +2375,7 @@ kernel void ozone_chem_col(
         float h2o_vmr = max(q_v[idx] * (28.9647f / 18.015f), 1.0e-6f);
         float h2o_st = max(h2o_vmr, 4.5e-6f);
         float ho2_vmr = 2.5e-10f * sqrt(max((h2o_st / 5.0e-6f) * (j_o1d_ht / 1.0e-4f), 0.0f)) * f_strat;
-        float l1_hox = 2.0f * (3.0e-11f * exp(200.0f / tk)) * (ho2_vmr * m_cm3) * o_over_o3;
+        float l1_hox = (2.0f * (3.0e-11f * exp(200.0f / tk)) * o_over_o3 + 2.0f * (1.1e-14f * exp(-490.0f / tk))) * (ho2_vmr * m_cm3);
 
         float psc_p = esm_sigmoid((90.0f - ph) / 10.0f) * esm_sigmoid((ph - 8.0f) / 3.0f);
         float psc_t = esm_sigmoid((PSC_T_K - tk) / 2.0f);
@@ -2926,7 +3044,7 @@ kernel void explicit_lightning_charge_col(
     float dx_eff = max(sqrt(dx * dy), DX_CORE_REF);
     float lwc_scale = sqrt(dx_eff / DX_CORE_REF);
     float c_clump = dx_eff / DX_CORE_REF;
-    float w_half = clamp(1.8f * pow(2000.0f / dx_eff, 0.35f), 0.7f, 3.4f);
+    float w_half = clamp(4.2f * pow(2000.0f / dx_eff, 0.35f), 0.7f, 6.5f);
     float w_half2 = w_half * w_half;
     float decay_ion = exp(-dt / TAU_ION);
     float dt_chg = TAU_ION * (-esm_expm1(-dt / TAU_ION));
@@ -3003,15 +3121,15 @@ kernel void explicit_lightning_charge_col(
             float lwc_f = lwc / (lwc + 0.15f);
             float t_gate = esm_sigmoid((t_c + 40.0f) / 3.0f) * esm_sigmoid(-t_c / 1.5f);
             float rar = lwc * vtg;
-            float rar_g = (rar * rar) / (rar * rar + 1.0f);
+            float rar_g = (rar * rar) / (rar * rar + 2.56f);
             float w_up = max(0.5f * (w_stag[idx] + w_stag[idx + M_u]), 0.0f);
             float w_g = (w_up * w_up) / (w_up * w_up + w_half2);
             float f_drop = 1.0f;
             if (has_nc) {
                 float nc_stp = max(RHO_AIR_REF * n_c_opt[idx], 0.0f);
-                float x_nc = nc_stp / 3.9e8f;
+                float x_nc = nc_stp / 2.0e8f;
                 float x_nc3 = x_nc * x_nc * x_nc;
-                f_drop = clamp((24.0f * x_nc3) / (1.0f + x_nc3), 0.0f, 24.0f);
+                f_drop = clamp(0.025f + (2.475f * x_nc3) / (1.0f + x_nc3), 0.0f, 2.50f);
             }
             float dq_i_raw = 0.0f;
             float dq_s_raw = 0.0f;
@@ -3419,7 +3537,7 @@ kernel void explicit_lightning_discharge_grp(
     }
 
     // Pass 2a (triggered domains): detect CG connection and symmetric bipolar IC charge integrals
-    float neut_eff = min(neut_frac * clamp(dom_max_ratio, 1.0f, 3.0f), 0.80f);
+    float neut_eff = min(neut_frac * clamp(dom_max_ratio, 1.0f, 6.0f), 0.85f);
     float z0 = z_c[0u * z_cols + zc_col];
     float dz0 = max(dz_c[0u * z_cols + zc_col], 1.0f);
     float area_sub = dx * dy;
@@ -3674,8 +3792,8 @@ kernel void crm_plume_scan_fwd(
                           qs1, om1, le1, gam1, dq1t, do1t, dl1t, dg1t);
         float dq_cond_u = clamp(dq_cond1 + ((q_u_mix - dq_cond1) - qs1) / gam1, 0.0f, q_u_mix);
 
-        float z_pg = clamp((ex0_c - ex_k1 - 0.035f * ex0_c) / (0.08f * ex0_c), 0.0f, 1.0f);
-        float f_prec_u = z_pg * (0.55f * om1 + 0.72f * (1.0f - om1));
+        float z_pg = clamp((ex0_c - ex_k1 - 0.055f * ex0_c) / (0.08f * ex0_c), 0.0f, 1.0f);
+        float f_prec_u = z_pg * (0.44f * om1 + 0.52f * (1.0f - om1));
         float dq_out_u = f_prec_u * dq_cond_u;
         float dq_det_u = (1.0f - f_prec_u) * dq_cond_u;
         float q_u_next = max(q_u_mix - dq_out_u, 0.0f);
@@ -3689,7 +3807,7 @@ kernel void crm_plume_scan_fwd(
         float r_det = clamp((m_prev - m_up) / max(m_prev, 1.0e-6f), 0.0f, 1.0f);
         float f_det_env = clamp(a + r_det, 0.05f, 1.0f);
         q_cld_pl_out[idx] = (f_det_env * m_up * dq_det_u) * inv_dmn;
-        h_plume_out[idx] = 0.0f;
+        h_plume_out[idx] = m_up * cp_d * clamp(th_u_next - th_env[idx_n], -30.0f, 30.0f) * ex_int[idx];
 
         m_up_save[idx] = m_up;
         q_u_save[idx] = q_u_next;
@@ -3788,12 +3906,13 @@ kernel void crm_plume_scan_bwd(
         float dq2_raw = dq_cond1 + ((q_u_mix - dq_cond1) - qs1) / gam1;
         float dq_cond_u = clamp(dq2_raw, 0.0f, q_u_mix);
 
-        float z_pg = clamp((ex0_c - ex_k1 - 0.035f * ex0_c) / (0.08f * ex0_c), 0.0f, 1.0f);
-        float f_prec_u = z_pg * (0.55f * om1 + 0.72f * (1.0f - om1));
+        float z_pg = clamp((ex0_c - ex_k1 - 0.055f * ex0_c) / (0.08f * ex0_c), 0.0f, 1.0f);
+        float f_prec_u = z_pg * (0.44f * om1 + 0.52f * (1.0f - om1));
         float dq_out_u = f_prec_u * dq_cond_u;
         float dq_det_u = (1.0f - f_prec_u) * dq_cond_u;
         float qun_raw = q_u_mix - dq_out_u;
         float q_u_next = max(qun_raw, 0.0f);
+        float th_u_next = th_u_mix + (le1 / (cp_d * ex_k1)) * dq_out_u;
 
         float mp_s = max(m_prev, 1.0e-6f);
         float r_det_raw = (m_prev - m_up) / mp_s;
@@ -3805,7 +3924,10 @@ kernel void crm_plume_scan_bwd(
         float gf_up = gfq_up[idx];
         float gqo = gq_out_pl[idx];
         float gqc = gq_cld_pl[idx];
-        (void)gh_plume;
+        float gh = gh_plume[idx];
+        float dth_p = th_u_next - th_env[idx_n];
+        float dth_pc = clamp(dth_p, -30.0f, 30.0f);
+        float exi = ex_int[idx];
 
         float qnb1 = qn_base[idx_n];
         float inv_dmn = 1.0f / dm[idx_n];
@@ -3814,7 +3936,8 @@ kernel void crm_plume_scan_bwd(
                      + gf_dn * (q_u_mix - qnb1)
                      + gf_up * (q_u_next - qnb1)
                      + gqo * (dq_out_u * inv_dmn)
-                     + gqc * (f_det_env * dq_det_u * inv_dmn);
+                     + gqc * (f_det_env * dq_det_u * inv_dmn)
+                     + gh * (cp_d * dth_pc * exi);
         float g_f_det_env = gqc * (m_up * dq_det_u * inv_dmn);
         float g_r_det_cl = (det_arg > 0.05f && det_arg < 1.0f) ? g_f_det_env : 0.0f;
         float g_r_det_raw = (r_det_raw > 0.0f && r_det_raw < 1.0f) ? g_r_det_cl : 0.0f;
@@ -3823,14 +3946,15 @@ kernel void crm_plume_scan_bwd(
 
         float g_qn_gate = (qun_raw > 0.0f) ? (adj_q_u + gf_up * m_up) : 0.0f;
         float g_q_u_mix = gf_dn * m_up + g_qn_gate;
-        float g_th_u_mix = adj_th_u;
+        float adj_th_un = adj_th_u + ((dth_p > -30.0f && dth_p < 30.0f) ? (gh * m_up * cp_d * exi) : 0.0f);
+        float g_th_u_mix = adj_th_un;
         float inv_cp_ex1 = 1.0f / (cp_d * ex_k1);
-        float g_dq_out_u = gqo * (m_up * inv_dmn) - g_qn_gate + adj_th_u * (le1 * inv_cp_ex1);
+        float g_dq_out_u = gqo * (m_up * inv_dmn) - g_qn_gate + adj_th_un * (le1 * inv_cp_ex1);
         float g_dq_det_u = gqc * (f_det_env * m_up * inv_dmn);
-        float g_le1 = (adj_th_u * dq_out_u) * inv_cp_ex1;
+        float g_le1 = (adj_th_un * dq_out_u) * inv_cp_ex1;
 
         float g_dq_cond_u = g_dq_out_u * f_prec_u + g_dq_det_u * (1.0f - f_prec_u);
-        float g_om1 = (z_pg * (-0.17f)) * ((g_dq_out_u - g_dq_det_u) * dq_cond_u);
+        float g_om1 = (z_pg * (-0.08f)) * ((g_dq_out_u - g_dq_det_u) * dq_cond_u);
 
         float g_dq2_raw = 0.0f;
         if (dq2_raw >= q_u_mix) {
@@ -3931,7 +4055,7 @@ kernel void crm_evap_scan_fwd(
         float subsat = max(qs_eq[idx] - qv_new[idx], 0.0f);
         float dq_wb = subsat / gamma_eq[idx];
         float rh_def = clamp(subsat / qs, 0.0f, 1.0f);
-        float k_ev = 2.1e-6f * (1.0f - f_cld_pred[idx]) * (om_eq[idx] + 0.5f * (1.0f - om_eq[idx]));
+        float k_ev = 4.5e-6f * (1.0f - f_cld_pred[idx]) * (om_eq[idx] + 0.5f * (1.0f - om_eq[idx]));
         float r_prec = max(pb * inv_dt, 0.0f);
         float dq_raw = k_ev * rh_def * sqrt(r_prec) * dt;
         float dmk = dm[idx];
@@ -3991,7 +4115,7 @@ kernel void crm_evap_scan_bwd(
         float ratio = subsat / qs;
         float rh_def = clamp(ratio, 0.0f, 1.0f);
         float om_fac = om + 0.5f * (1.0f - om);
-        float k_ev = 2.1e-6f * (1.0f - fcld) * om_fac;
+        float k_ev = 4.5e-6f * (1.0f - fcld) * om_fac;
         float r_prec = max(pb * inv_dt, 0.0f);
         float sqrt_r = sqrt(r_prec);
         float dq_raw = k_ev * rh_def * sqrt_r * dt;
@@ -4038,8 +4162,8 @@ kernel void crm_evap_scan_bwd(
             g_pb += 0.5f * g_raw * k_ev * rh_def / sqrt_r;
         }
 
-        g_f_cld_pred[idx] = -g_k_ev * 2.1e-6f * om_fac;
-        g_om_eq[idx] = g_k_ev * 2.1e-6f * (1.0f - fcld) * 0.5f;
+        g_f_cld_pred[idx] = -g_k_ev * 4.5e-6f * om_fac;
+        g_om_eq[idx] = g_k_ev * 4.5e-6f * (1.0f - fcld) * 0.5f;
         g_gamma_eq[idx] = -g_dq_wb * (subsat / (gam * gam));
 
         float g_ratio = (ratio > 0.0f && ratio < 1.0f) ? g_rh_def : 0.0f;
@@ -5286,7 +5410,7 @@ def run_crm_plume_scan_fwd_metal(
     m_up_save = torch.empty((k_cnt, b_cnt), device=dev, dtype=dtype)
     q_u_save = torch.empty((k_cnt, b_cnt), device=dev, dtype=dtype)
     th_u_save = torch.empty((k_cnt, b_cnt), device=dev, dtype=dtype)
-    inv_t_span = 1.0 / max(float(C.T_LIQ_ALL - C.T_ICE_ALL), 1.0)
+    inv_t_span = 0.2
     lib.crm_plume_scan_fwd(
         m_raw_all.contiguous(), m_max.contiguous(), alpha_ent.contiguous(),
         init_gate.contiguous(), qn_base.contiguous(), th_l.contiguous(),
@@ -5295,7 +5419,7 @@ def run_crm_plume_scan_fwd_metal(
         fq_dn, fq_up, h_plume, q_out_pl, q_cld_pl, m_up_save, q_u_save, th_u_save,
         [k_cnt, b_cnt, 0, 0],
         [float(C.CP_D), float(C.L_V0), float(C.L_F0), float(C.T_FREEZE)],
-        [float(C.EPS_WATER), float(C.T_ICE_ALL), float(inv_t_span), float(C.R_V)],
+        [float(C.EPS_WATER), float(C.T_ICE_ALL - 5.0), float(inv_t_span), float(C.R_V)],
         threads=b_cnt,
     )
     return fq_dn, fq_up, h_plume, q_out_pl, q_cld_pl, m_up_save, q_u_save, th_u_save
@@ -5326,7 +5450,7 @@ def run_crm_plume_scan_bwd_metal(
     """Execute exact reverse-mode adjoint of the entraining convective plume scan on Metal/CUDA."""
     k_cnt, b_cnt = int(m_raw_all.shape[0]), int(m_raw_all.shape[1])
     grad_m_raw = torch.empty((k_cnt, b_cnt), device=m_raw_all.device, dtype=m_raw_all.dtype)
-    inv_t_span = 1.0 / max(float(C.T_LIQ_ALL - C.T_ICE_ALL), 1.0)
+    inv_t_span = 0.2
     lib.crm_plume_scan_bwd(
         gfq_dn.contiguous(), gfq_up.contiguous(), gh_plume.contiguous(),
         gq_out_pl.contiguous(), gq_cld_pl.contiguous(),
@@ -5338,7 +5462,7 @@ def run_crm_plume_scan_bwd_metal(
         grad_m_raw,
         [k_cnt, b_cnt, 0, 0],
         [float(C.CP_D), float(C.L_V0), float(C.L_F0), float(C.T_FREEZE)],
-        [float(C.EPS_WATER), float(C.T_ICE_ALL), float(inv_t_span), float(C.R_V)],
+        [float(C.EPS_WATER), float(C.T_ICE_ALL - 5.0), float(inv_t_span), float(C.R_V)],
         threads=b_cnt,
     )
     return grad_m_raw

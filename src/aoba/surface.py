@@ -123,7 +123,7 @@ PSI_AIR_MM: float = 1.0e7          # Air-dry matric potential Psi_air [mm] (CLM5
 
 # Snow & albedo constants (MATSIRO6 Ch. 8; Yang et al., 1997)
 RHO_SNOWPACK: float = 250.0        # Representative bulk snowpack density [kg m^-3]
-SWE_GLACIER_MAX: float = 1000.0    # Maximum SWE before glacier calving/runoff [kg m^-2] (MATSIRO6 Eq. 8.44)
+SWE_GLACIER_MAX: float = 200.0    # Maximum SWE before glacier calving/runoff [kg m^-2] (MATSIRO6 Eq. 8.44)
 TAU_SNOW_AGE: float = 1.0e6        # Snow aging timescale tau_age [s] (Yang et al., 1997; MATSIRO6 Eq. 8.60)
 ALB_SNOW_VIS_NEW: float = 0.90     # Fresh snow visible albedo [-] (MATSIRO6 Sec. 8.8.1)
 ALB_SNOW_NIR_NEW: float = 0.72     # Fresh snow near-IR albedo [-] (MATSIRO6 Sec. 8.8.1)
@@ -205,6 +205,7 @@ class SurfaceState:
     t_soil_deep: torch.Tensor | None = None
     w_aquifer_mm: torch.Tensor | None = None
     f_org_soil: torch.Tensor | None = None
+    f_ice_prog: torch.Tensor | None = None       # Optional ITD prognostic sea-ice concentration [-]
 
     def invalidate_surface_type_caches(self) -> None:
         """Invalidate cached int32 surface-type device buffers & CUDA Graph epoch after ice-sheet/topography changes."""
@@ -495,9 +496,10 @@ def compute_bare_soil_albedo_moisture(w_liq_top: torch.Tensor) -> tuple[torch.Te
     `Delta = max(0.11 - 0.40 * w_liq_top, 0)` down to wet soil `(VIS = 0.14, NIR = 0.28)`.
     """
     wetness = torch.clamp(w_liq_top / SOIL_POROSITY, 0.0, 1.0)
-    # Continuous smooth reduction from dry desert sand to moist soil
-    alb_vis = 0.14 + 0.14 * torch.pow(1.0 - wetness, 1.5)
-    alb_nir = 0.28 + 0.22 * torch.pow(1.0 - wetness, 1.5)
+    # Continuous smooth reduction from dry desert sand (broadband ~0.317) to moist soil (~0.169)
+    dry_fac = torch.pow(1.0 - wetness, 1.5)
+    alb_vis = 0.11 + 0.11 * dry_fac
+    alb_nir = 0.22 + 0.18 * dry_fac
     return alb_vis, alb_nir
 
 
@@ -529,6 +531,8 @@ def compute_surface_albedos(
             f_pasture=sfc.f_pasture,
             f_pond=sfc.f_pond,
             w_snow_canopy=sfc.w_snow_canopy,
+            t_seaice=sfc.t_seaice,
+            f_ice_prog=sfc.f_ice_prog,
             consts=(
                 float(ALB_SNOW_VIS_NEW),
                 float(ALB_SNOW_NIR_NEW),
@@ -623,20 +627,24 @@ def compute_surface_albedos(
         l_nir_dir = (1.0 - f_sn_can) * l_nir_dir + f_sn_can * sn_nir_dir
         l_nir_dif = (1.0 - f_sn_can) * l_nir_dif + f_sn_can * sn_nir_dif
 
-    # 2. Ocean + Hibler (1979) linear demarcation-thickness fractional sea ice (Briegleb et al., 1986)
-    f_ice = torch.where(
-        is_ocean,
-        torch.clamp(torch.clamp(sfc.m_seaice, min=0.0) / MC_SEAICE_CRIT, 0.0, 1.0),
-        torch.zeros_like(mu0),
-    )
+    # 2. Ocean + prognostic ITD (or Hibler linear demarcation M_i / M_crit fallback) fractional sea-ice area
+    f_ice_lin = torch.clamp(torch.clamp(sfc.m_seaice, min=0.0) / MC_SEAICE_CRIT, 0.0, 1.0)
+    if getattr(sfc, "f_ice_prog", None) is not None and sfc.f_ice_prog is not None:
+        f_ice_raw = torch.where(sfc.m_seaice > 1.0e-6, torch.clamp(sfc.f_ice_prog, 0.0, 1.0), f_ice_lin)
+    else:
+        f_ice_raw = f_ice_lin
+    f_ice = torch.where(is_ocean, f_ice_raw, torch.zeros_like(mu0))
     ocn_dir, ocn_dif = compute_ocean_albedo_briegleb(mu0)
     swe_on_ice = torch.clamp(sfc.swe_seaice, min=0.0) / torch.clamp(f_ice, min=1.0e-3)
     f_sn_ice = torch.tanh(swe_on_ice / 15.0)
+    w_wet_sn = torch.clamp((sfc.t_seaice - (C.T_FREEZE - 1.5)) / 1.5, 0.0, 1.0)
+    alb_sn_v_ice = ALB_SNOW_VIS_NEW - 0.12 * w_wet_sn
+    alb_sn_n_ice = ALB_SNOW_NIR_NEW - 0.15 * w_wet_sn
     fp_ice = torch.clamp(sfc.f_pond, 0.0, 0.12) if sfc.f_pond is not None else torch.zeros_like(f_sn_ice)
     bare_vis = (1.0 - fp_ice) * ALB_SEAICE_VIS + fp_ice * ALB_POND_VIS
     bare_nir = (1.0 - fp_ice) * ALB_SEAICE_NIR + fp_ice * ALB_POND_NIR
-    ice_vis = ((1.0 - f_sn_ice) * bare_vis + f_sn_ice * ALB_SNOW_VIS_NEW) * imp_mult
-    ice_nir = (1.0 - f_sn_ice) * bare_nir + f_sn_ice * ALB_SNOW_NIR_NEW
+    ice_vis = ((1.0 - f_sn_ice) * bare_vis + f_sn_ice * alb_sn_v_ice) * imp_mult
+    ice_nir = (1.0 - f_sn_ice) * bare_nir + f_sn_ice * alb_sn_n_ice
 
     o_vis_dir = (1.0 - f_ice) * ocn_dir + f_ice * ice_vis
     o_vis_dif = (1.0 - f_ice) * ocn_dif + f_ice * ice_vis
@@ -1773,7 +1781,9 @@ def _land_post_newton_core(
     else:
         w_sn_can = torch.zeros_like(e_inter_pos)
         e_sn_can = torch.zeros_like(e_inter_pos)
-    sw_max_rate = (1.05 / 3600.0) * water_stress * (s_root_cap / 150.0)
+    f_veg_r_s = torch.where(has_veg, f_veg_rad, torch.zeros_like(f_veg_rad))
+    lai_vasc = -torch.log(torch.clamp(1.0 - f_veg_r_s, min=0.002))
+    sw_max_rate = (1.05 / 3600.0) * water_stress * (0.60 + 0.35 * torch.clamp(lai_vasc, min=0.0, max=6.2))
     e_trans = torch.minimum(
         torch.minimum(e_trans_pos, sw_max_rate),
         torch.where(is_terrestrial, w_avail_root / dt, e_trans_pos),
@@ -1855,14 +1865,15 @@ def _land_post_newton_core(
     g_into_soil = sw_abs + lw_down - lw_up_l - shf_l - lhf_l - C.L_F0 * (melt_tot + bare_ice_melt_pot) - s_can
     swe_after_melt = torch.clamp(swe_mid - melt_tot * dt, min=0.0)
 
+    f_glac_calve = -math.expm1(-min(max(float(dt) / (90.0 * 86400.0), 0.0), 10.0))
     if dynamic_icesheet_active:
         glacier_runoff = torch.where(
             is_ice,
             torch.zeros_like(swe_after_melt),
-            torch.clamp(swe_after_melt - SWE_GLACIER_MAX, min=0.0) / dt,
+            (torch.clamp(swe_after_melt - SWE_GLACIER_MAX, min=0.0) * f_glac_calve) / dt,
         )
     else:
-        glacier_runoff = torch.clamp(swe_after_melt - SWE_GLACIER_MAX, min=0.0) / dt
+        glacier_runoff = (torch.clamp(swe_after_melt - SWE_GLACIER_MAX, min=0.0) * f_glac_calve) / dt
     swe_next = swe_after_melt - glacier_runoff * dt
     smb_ice_land = torch.where(
         is_terrestrial,
@@ -2056,10 +2067,13 @@ def _ocean_seaice_post_core(
     else:
         imp_mult = 1.0
     fp0 = torch.clamp(f_pond, 0.0, 0.12) if f_pond is not None else torch.zeros_like(f_sn_ice)
+    w_wet_sn = torch.clamp((t_seaice - (C.T_FREEZE - 1.5)) / 1.5, 0.0, 1.0)
+    alb_sn_v_ice = ALB_SNOW_VIS_NEW - 0.12 * w_wet_sn
+    alb_sn_n_ice = ALB_SNOW_NIR_NEW - 0.15 * w_wet_sn
     bare_vis = (1.0 - fp0) * ALB_SEAICE_VIS + fp0 * ALB_POND_VIS
     bare_nir = (1.0 - fp0) * ALB_SEAICE_NIR + fp0 * ALB_POND_NIR
-    ice_vis = ((1.0 - f_sn_ice) * bare_vis + f_sn_ice * ALB_SNOW_VIS_NEW) * imp_mult
-    ice_nir = (1.0 - f_sn_ice) * bare_nir + f_sn_ice * ALB_SNOW_NIR_NEW
+    ice_vis = ((1.0 - f_sn_ice) * bare_vis + f_sn_ice * alb_sn_v_ice) * imp_mult
+    ice_nir = (1.0 - f_sn_ice) * bare_nir + f_sn_ice * alb_sn_n_ice
     sw_abs_si = (sw1_dir_down + sw1_dif_down) * (1.0 - ice_vis) + (sw2_dir_down + sw2_dif_down) * (1.0 - ice_nir)
 
     res_atm = sw_abs_si + lw_down - lw_up_si0 - shf_si0 - C.L_S0 * subl_si0
@@ -2129,6 +2143,19 @@ def _ocean_seaice_post_core(
 
     e_freeze = cw_ml * torch.clamp(t_frz_s - t_ml_prov, min=0.0)
     dt_ml_pos = torch.clamp(t_ml_prov - t_frz_s, min=0.0)
+    has_lead_frazil = ((1.0 - f_ice) > 0.01) & (g_down_ow0 < 0.0) & (dt_ml_pos > 0.0) & (dt_ml_pos < 0.40)
+    e_frazil = torch.where(
+        has_lead_frazil,
+        torch.clamp(
+            torch.minimum(
+                cw_ml * (0.40 - dt_ml_pos),
+                -float(dt) * (1.0 - f_ice) * g_down_ow0 * 0.35 * (1.0 - dt_ml_pos / 0.40),
+            ),
+            min=0.0,
+        ),
+        torch.zeros_like(dt_ml_pos),
+    )
+    e_freeze = e_freeze + e_frazil
     # McPhee (1992) pack-ice shielded ocean-ice turbulent basal heat flux using u_*,ocn = (1 - 0.65 f_ice) sqrt(rho_a/rho_sw) u_*,a
     if u_star_ocean is not None:
         u_star_ocn = torch.clamp(
@@ -2161,7 +2188,7 @@ def _ocean_seaice_post_core(
     # Exact water+ice enthalpy closure: cw_ml * dt_ml_lat - L_f0 * (m_si_next + swe_si_next - m_seaice - swe_seaice) == q_rem_melt
     dt_ml_lat = (q_rem_melt + C.L_F0 * (m_freeze + dm_sw_fl - m_melt - swe_melt_ow)) / cw_ml
     t_ml_next, comp2 = _kahan_add(t_ml_prov, dt_ml_lat, comp1)
-    comp_final = torch.where((e_freeze > 0.0) | (m_melt > 0.0) | (swe_melt_ow > 0.0), torch.zeros_like(comp2), comp2)
+    comp_final = torch.where((t_ml_prov <= t_frz_s) | (m_melt > 0.0) | (swe_melt_ow > 0.0), torch.zeros_like(comp2), comp2)
 
     # Update open-water fluxes consistently with dt_ml_flux for exact atmosphere-ocean energy conservation
     shf_ow = shf_ow0 + dshf_dT * dt_ml_flux
@@ -2886,6 +2913,7 @@ def _step_surface_compacted_impl(
         pre_bio_fn = maybe_cuda_compile(_surface_land_newton_pre_bio_core, device=dev)
         jac_fn = maybe_cuda_compile(_land_newton_jacobian_core, device=dev)
 
+    q_af = qv_1_t
     for _eb_it in range(n_eb_iter):
         t_eff_mo = torch.where(
             has_veg_t,
@@ -3422,6 +3450,7 @@ def step_surface(
         pre_bio_fn = maybe_cuda_compile(_surface_land_newton_pre_bio_core, device=dev_l)
         jac_fn = maybe_cuda_compile(_land_newton_jacobian_core, device=dev_l)
 
+    q_af = qv_1
     for _eb_it in range(n_eb_iter):
         # 1. Surface-layer RSL aerodynamic transfer g_a evaluated at composite radiative/canopy-air temperature
         t_eff_mo = torch.where(

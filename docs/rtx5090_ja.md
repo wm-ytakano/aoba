@@ -84,6 +84,8 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
 - **`--reset-clock` を必ず付ける。** リスタートはスピンアップ 30 年目の時刻を持っており、付けないと開始年が `min(years, 31)` になる。本番構成は `years = 10` なので、10 年目の 1 年だけを回して終わってしまう。
 
 - 本番構成は `config/aoba_default.toml` から海洋の 2 行（`ocean_glevel` / `ocean_nz`）と `[output]` の出力設定（§5）だけを変えたもの。`OG7z64` 構成を使いたい場合は 40 GB 以上の GPU が必要。
+- `config/rtx5090/*.toml` は、`config/rtx5090/make_configs.py` が本家の `config/aoba_default.toml` とプリセットに上書き値を当てて生成している。本家を取り込んだら `python config/rtx5090/make_configs.py` を実行し直す。上書き値を変えるときは、生成されたファイルではなくスクリプトを編集する。
+- 本家 V23.1（2026-12-10 に取り込み）では物理の追加・調整で計算が重くなった。最小構成 G4 の短縮積分は 9.3 秒/日から **18.0 秒/日** になった（同じ RTX 5090、CRM 32×1 のまま）。§3 と §6 の実測値は取り込み前のもの。
 - `crm_col_chunk = 0`（自動）のままでよい。
 - 設計上 1 ジョブ = 1 GPU。GPU 1 枚では実験を直列に回す。
 

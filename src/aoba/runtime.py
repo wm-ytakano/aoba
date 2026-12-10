@@ -18,6 +18,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+from typing import Any
 import urllib.request
 import uuid
 import torch
@@ -314,6 +315,7 @@ def compute_optimal_chunks(
     ocean_nz: int = 0,
     ocean_mode: str = "ekman_sw",
     crm_sfc_tiles: int = 8,
+    ocean_on_same_device: bool = True,
 ) -> dict[str, Any]:
     """Compute fastest memory-safe `crm_col_chunk` and `rad_col_chunk` scaled to resident state and device VRAM."""
     if hw is None:
@@ -327,7 +329,7 @@ def compute_optimal_chunks(
 
     # Estimate permanent device-resident model state + caches [bytes] across resolved grids
     resident_bytes = float((150 * nz_safe + 140 * nz_safe * tiles_eff) * n_cells)
-    if str(ocean_mode).strip().lower() == "ogcm_3d":
+    if ocean_on_same_device and str(ocean_mode).strip().lower() in ("ogcm_3d", "ogcm_only"):
         g_ocn = int(ocean_glevel) if int(ocean_glevel) > 0 else int(glevel)
         nz_ocn = int(ocean_nz) if int(ocean_nz) > 0 else 18
         n_ocn = 10 * (4 ** max(g_ocn, 0)) + 2
@@ -382,6 +384,14 @@ def compute_optimal_chunks(
             crm_chunk = min(crm_chunk, crm_cap_mem)
         rad_single_pass = rad_chunk >= m_sub
         crm_single_pass = crm_chunk >= n_cells
+    elif hw.backend == "cuda" and n_cells >= 262_144 and float(hw.device_mem_gb) <= 60.0:
+        # At glevel>=8 on <=48 GiB GPUs, 32,768 columns saturates all A100/H100 SMs while capping
+        # CRM/SGS/MYNN/CKD working buffers under ~0.6 GiB so host RK3/FCT have ample room.
+        rad_chunk = min(rad_chunk, 32768)
+        crm_cap_highres = max(4096, ((32768 // max(n_sub, 1)) // 512) * 512)
+        crm_chunk = min(crm_chunk, crm_cap_highres)
+        rad_single_pass = rad_chunk >= m_sub
+        crm_single_pass = crm_chunk >= n_cells
 
     return {
         "crm_col_chunk": int(crm_chunk),
@@ -399,11 +409,29 @@ def resolve_runtime_chunks(
     cfg: Any,
     device: torch.device | str | None = None,
     hw: HardwareProfile | None = None,
+    ocean_on_same_device: bool | None = None,
 ) -> dict[str, Any]:
     """Auto-fill (`<= 0`) and safely clamp `cfg.crm_col_chunk` and `cfg.rad_col_chunk` for `device`."""
     dev = torch.device(device) if device is not None else None
     if hw is None:
         hw = detect_hardware_profile(dev)
+    if ocean_on_same_device is None:
+        od_spec = str(getattr(cfg, "ocean_device", "same") or "same").strip().lower()
+        om_spec = str(getattr(cfg, "ocean_mode", "ekman_sw") or "ekman_sw").strip().lower()
+        if om_spec != "ogcm_3d" or od_spec in ("", "same"):
+            ocean_on_same_device = True
+        elif od_spec == "auto":
+            ocean_on_same_device = not (
+                dev is not None and dev.type == "cuda" and torch.cuda.is_available() and torch.cuda.device_count() >= 2
+            )
+        elif od_spec == "cpu":
+            ocean_on_same_device = (dev is not None and dev.type == "cpu")
+        elif od_spec.startswith("cuda"):
+            o_idx = int(od_spec.split(":")[1]) if ":" in od_spec else 0
+            a_idx = resolve_device_index(dev) if (dev is not None and dev.type == "cuda") else -1
+            ocean_on_same_device = (dev is not None and dev.type == "cuda" and o_idx == a_idx)
+        else:
+            ocean_on_same_device = True
     if dev is not None and dev.type == "cpu" and hw.backend != "cpu":
         hw_eff = HardwareProfile(
             chip_name=hw.chip_name,
@@ -427,6 +455,7 @@ def resolve_runtime_chunks(
         ocean_nz=int(getattr(cfg, "ocean_nz", 0)),
         ocean_mode=str(getattr(cfg, "ocean_mode", "ekman_sw")),
         crm_sfc_tiles=int(getattr(cfg, "crm_sfc_tiles", 8)),
+        ocean_on_same_device=bool(ocean_on_same_device),
     )
     if int(cfg.crm_col_chunk) <= 0:
         cfg.crm_col_chunk = int(opt["crm_col_chunk"])
@@ -572,7 +601,51 @@ _CUDA_GRAPH_MAX_ENTRIES: int = 128
 _CUDA_GRAPH_POOL_BY_DEV: dict[tuple[int, str], object] = {}
 _CUDA_GRAPH_TRAIN_POOL_BY_DEV: dict[int, object] = {}
 _CUDA_AUX_STREAMS: dict[tuple[int, str], object] = {}
+_CUDA_HIGHRES_STREAMING_DEVS: set[int] = set()
+HIGHRES_3D_ELEMS_THRESHOLD: int = 20_000_000
 _OUTER_CG_TLS = threading.local()
+
+
+def configure_highres_device_policy(
+    device: torch.device | str | int | None,
+    n_cells: int,
+    nz: int = 48,
+) -> bool:
+    """Enable streaming workspace recycling and bypass outer CUDA Graph duplication at glevel>=8 scale."""
+    if device is None or not torch.cuda.is_available():
+        return False
+    dev = torch.device(f"cuda:{device}") if isinstance(device, int) else torch.device(device)
+    if dev.type != "cuda":
+        return False
+    idx = resolve_device_index(dev)
+    mem_gb = float(torch.cuda.get_device_properties(idx).total_memory) / (1024.0 ** 3)
+    vol_3d = int(n_cells) * max(int(nz), 1)
+    enable_streaming = (vol_3d >= HIGHRES_3D_ELEMS_THRESHOLD and mem_gb <= 60.0) or (vol_3d >= 60_000_000)
+    if enable_streaming:
+        _CUDA_HIGHRES_STREAMING_DEVS.add(idx)
+        clear_cuda_graph_cache(idx)
+    else:
+        _CUDA_HIGHRES_STREAMING_DEVS.discard(idx)
+    return enable_streaming
+
+
+def should_pin_gpu_workspace(device: torch.device, n_3d_elems: int) -> bool:
+    """Return False when multi-GB 3D workspaces should recycle through CUDACachingAllocator across phases."""
+    if device.type != "cuda":
+        return True
+    if torch.cuda.is_current_stream_capturing() or _cg_outer_depth() > 0:
+        return True
+    idx = resolve_device_index(device)
+    if idx in _CUDA_HIGHRES_STREAMING_DEVS:
+        return False
+    if int(n_3d_elems) >= HIGHRES_3D_ELEMS_THRESHOLD:
+        try:
+            mem_gb = float(torch.cuda.get_device_properties(idx).total_memory) / (1024.0 ** 3)
+            if mem_gb <= 60.0 or int(n_3d_elems) >= 60_000_000:
+                return False
+        except Exception:
+            pass
+    return True
 
 
 def _cg_outer_depth() -> int:
@@ -689,6 +762,8 @@ def can_use_cuda_graph(device: torch.device | torch.Tensor | str | None) -> bool
     dev_type = device.type if isinstance(device, torch.device) else str(device).split(":")[0]
     if not (dev_type == "cuda" and torch.cuda.is_available()):
         return False
+    if resolve_device_index(device) in _CUDA_HIGHRES_STREAMING_DEVS:
+        return False
     try:
         from aoba.autotune import get_tuned_flag
 
@@ -770,6 +845,8 @@ def run_cuda_graph_cached(
     if any(t.requires_grad for t in live_inputs):
         return body_fn(live_inputs)
     dev_idx = resolve_device_index(live_inputs[0].device if live_inputs else None)
+    if dev_idx in _CUDA_HIGHRES_STREAMING_DEVS:
+        return body_fn(live_inputs)
     scoped_key = (dev_idx,) + key
     slot = _cg_cache_get(scoped_key)
     if slot is not None and slot.get("failed", False):
@@ -852,6 +929,8 @@ def run_cuda_graph_train_step(
     capture applies the exact single gradient update for the capture step with zero extra steps.
     """
     dev_idx = resolve_device_index(live_inputs[0].device if live_inputs else None)
+    if dev_idx in _CUDA_HIGHRES_STREAMING_DEVS:
+        return train_body_fn(live_inputs)
     scoped_key = (dev_idx,) + key
     slot = _cg_cache_get(scoped_key)
     if slot is not None and slot.get("failed", False):

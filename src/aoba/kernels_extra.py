@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from aoba import constants as C
-from aoba.runtime import clear_cuda_graph_cache, resolve_device_index
+from aoba.runtime import clear_cuda_graph_cache, resolve_device_index, should_pin_gpu_workspace
 
 _MAX_WS_CACHE: int = 32
 _FCT_WS_CACHE: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
@@ -571,7 +571,7 @@ kernel void crm_sgs_eddy_uv(
         d_sgs  = (cs_lam2_s / pr_n) * stab_fac * (1.0f - g_coef * ri);
     }
 
-    float nu_bg = 0.004f * (dx * dy) / 10.0f;
+    float nu_bg = 0.001f * (dx * dy) / 10.0f;
     if (nu_max > 0.0f) {
         nu_sgs = min(nu_sgs, max(nu_max - nu_bg, 0.0f));
         d_sgs  = min(d_sgs, nu_max);
@@ -622,7 +622,7 @@ kernel void crm_sgs_heat_w(
     float dy = f_p.y;
     float inv_dx = 1.0f / dx;
     float inv_dy = 1.0f / dy;
-    float nu_bg = 0.004f * (dx * dy) / 10.0f;
+    float nu_bg = 0.001f * (dx * dy) / 10.0f;
 
     uint base_k = k * M + col * stride_c;
     uint idx_xm1 = base_k + iy * nx + ix_m1;
@@ -1877,9 +1877,10 @@ kernel void crm_mynn_col(
     float q_min_vel = sqrt(q2_floor);
     float zw0 = z_w[col_dz];
 
-    // Pass 1 (zero local arrays, early break at 4 km): turbulent length scale l_t_col
+    // Pass 1 (zero local arrays, early break at 4 km): turbulent length scale l_t_col + PBL LWP for top-down cooling
     float num_lt = 0.0f;
     float den_lt = 0.0f;
+    float lwp_pbl = 0.0f;
     for (uint k = 0u; k < nz; ++k) {
         uint dz_idx = k * dz_cols + col_dz;
         float zrel = z_c[dz_idx] - zw0;
@@ -1889,13 +1890,19 @@ kernel void crm_mynn_col(
         float dzc = dz_c[dz_idx];
         num_lt += q_exc * zrel * dzc;
         den_lt += q_exc * dzc;
+        if (zrel <= 2500.0f) {
+            lwp_pbl += rho_d[k * M + m] * max(qc_in[k * M + m], 0.0f) * dzc;
+        }
     }
 
     float l_t_col = clamp(0.23f * num_lt / max(den_lt, 1.0e-4f), 20.0f, 500.0f);
+    float u_brad = min(40.0f * lwp_pbl, 40.0f);
+    float b_rad = 1.6e-3f * ((u_brad < 1.0e-3f) ? (u_brad * (1.0f - 0.5f * u_brad)) : (1.0f - exp(-u_brad)));
+    float b_eff = sfc_buoy + b_rad;
     float us_safe = max(u_star, 0.02f);
-    float b_sfc_nz = (fabs(sfc_buoy) < 1.0e-9f) ? 1.0e-9f : sfc_buoy;
+    float b_sfc_nz = (fabs(b_eff) < 1.0e-9f) ? 1.0e-9f : b_eff;
     float l_mo = -(us_safe * us_safe * us_safe) / (kappa_vk * b_sfc_nz);
-    float q_conv = (sfc_buoy > 0.0f) ? exp2((1.0f / 3.0f) * log2(sfc_buoy * l_t_col)) : 0.0f;
+    float q_conv = (b_eff > 0.0f) ? exp2((1.0f / 3.0f) * log2(b_eff * l_t_col)) : 0.0f;
     float af_ratio = (A1 * F1) / (A2 * F2);
     float inv_af_ratio = 1.0f / af_ratio;
 
@@ -1926,7 +1933,7 @@ kernel void crm_mynn_col(
         float pres = p_ref * arg * exner;
         float theta = thm / (1.0f + rv_ov_rd * qv);
         float temp = exner * theta;
-        float theta_l = no_sat_adj ? theta : (theta - (lv0 * qc + ls0 * qi) / (cp_d * exner));
+        float theta_l = theta - (lv0 * qc + ls0 * qi) / (cp_d * exner);
         float u_c = u_in[idx];
         float v_c = v_in[idx];
         float zc = z_c[dz_idx];
@@ -1962,7 +1969,8 @@ kernel void crm_mynn_col(
             float b_cond = (temp_int / theta_int) * dqsl;
             float c_cond = (1.0f + zvir * qn_int - (1.0f + zvir) * qc_int) * (theta_int * lv0 / (temp_int * cp_d)) - (1.0f + zvir) * theta_int;
 
-            float r_grid = (!no_sat_adj && qc_int > 1.0e-6f) ? 1.0f : 0.0f;
+            float r_sub = clamp((qn_int - 0.865f * qsl) / max(0.270f * qsl, 1.0e-7f), 0.0f, 1.0f);
+            float r_grid = max((qc_int > 1.0e-6f) ? 1.0f : 0.0f, r_sub);
             float beta_th0 = 1.0f + zvir * qn_int - (1.0f + zvir) * qc_int - 0.5f * r_grid * a_cond * b_cond * c_cond;
             float beta_q0 = zvir * theta_int + 0.5f * r_grid * a_cond * c_cond;
             float n2_init = (gravity / theta_int) * (beta_th0 * dthl_dz + beta_q0 * dqn_dz);
@@ -4768,7 +4776,7 @@ kernel void crm_2d_sgs_simd(
     float gravity = f_p.z;
     float inv_dx = 1.0f / dx;
     float inv_dx2 = inv_dx * inv_dx;
-    float nu_bg = 0.004f * (dx * dy) / 10.0f;
+    float nu_bg = 0.001f * (dx * dy) / 10.0f;
 
     float u_cur = u[tid];
     float v_cur = v[tid];
@@ -7196,8 +7204,8 @@ kernel void surface_land_pre_newton_elem(
 
     float wet = clamp(wl0 / soil_por, 0.0f, 1.0f);
     float dry15 = pow(1.0f - wet, 1.5f);
-    float soil_v = 0.14f + 0.14f * dry15;
-    float soil_n = 0.28f + 0.22f * dry15;
+    float soil_v = 0.11f + 0.11f * dry15;
+    float soil_n = 0.22f + 0.18f * dry15;
     float ag_vd = (1.0f - a_sn) * soil_v + a_sn * sn_vd;
     float ag_vf = (1.0f - a_sn) * soil_v + a_sn * sn_vf;
     float ag_nd = (1.0f - a_sn) * soil_n + a_sn * sn_nd;
@@ -7458,7 +7466,9 @@ kernel void surface_land_post_newton_elem(
     float w_sn_can = has_sn_can ? max(w_sn_can_in[i], 0.0f) : 0.0f;
     float e_sn_can = (has_sn_can && has_veg && !is_ice) ? min(max(e_in_pos - e_inter, 0.0f), w_sn_can * inv_dt) : 0.0f;
 
-    float sw_max_rate = (1.05f / 3600.0f) * wstress_in[i] * (s_root_in[i] * (1.0f / 150.0f));
+    float f_veg_r_s = has_veg ? f_veg_rad : 0.0f;
+    float lai_vasc = -log(max(1.0f - f_veg_r_s, 0.002f));
+    float sw_max_rate = (1.05f / 3600.0f) * wstress_in[i] * (0.60f + 0.35f * clamp(lai_vasc, 0.0f, 6.2f));
     float e_trans = min(e_tr_pos, sw_max_rate);
     if (is_terr) e_trans = min(e_trans, w_avail_in[i] * inv_dt);
 
@@ -7515,7 +7525,9 @@ kernel void surface_land_post_newton_elem(
     float g_into_soil = sw_abs_in[i] + lw_down - lw_up_l - shf_l - lhf_l - l_f0 * (melt_tot + bare_melt_pot) - s_can;
     float swe_after = max(swe_mid - melt_tot * dt, 0.0f);
 
-    float glac_runoff = (is_ice && dyn_ice) ? 0.0f : (max(swe_after - swe_glac, 0.0f) * inv_dt);
+    float x_calv = clamp(dt / (90.0f * 86400.0f), 0.0f, 10.0f);
+    float f_calv = (x_calv < 1.0e-3f) ? (x_calv * (1.0f - 0.5f * x_calv)) : (1.0f - exp(-x_calv));
+    float glac_runoff = (is_ice && dyn_ice) ? 0.0f : ((max(swe_after - swe_glac, 0.0f) * f_calv) * inv_dt);
     float swe_next = (is_ice && dyn_ice) ? swe_after : (swe_after - glac_runoff * dt);
     float smb_ice = is_terr ? (snow_thru + dew_frost_g - e_snow - melt_tot - bare_melt_pot) : 0.0f;
 
@@ -8468,9 +8480,10 @@ kernel void crm_mynn_col_128(
     float q_min_vel = sqrt(q2_floor);
     float zw0 = z_w[col_dz];
 
-    // Pass 1 (zero local arrays, early break at 4 km): turbulent length scale l_t_col
+    // Pass 1 (zero local arrays, early break at 4 km): turbulent length scale l_t_col + PBL LWP for top-down cooling
     float num_lt = 0.0f;
     float den_lt = 0.0f;
+    float lwp_pbl = 0.0f;
     for (uint k = 0u; k < nz; ++k) {
         uint dz_idx = k * dz_cols + col_dz;
         float zrel = z_c[dz_idx] - zw0;
@@ -8480,13 +8493,19 @@ kernel void crm_mynn_col_128(
         float dzc = dz_c[dz_idx];
         num_lt += q_exc * zrel * dzc;
         den_lt += q_exc * dzc;
+        if (zrel <= 2500.0f) {
+            lwp_pbl += rho_d[k * M + m] * max(qc_in[k * M + m], 0.0f) * dzc;
+        }
     }
 
     float l_t_col = clamp(0.23f * num_lt / max(den_lt, 1.0e-4f), 20.0f, 500.0f);
+    float u_brad = min(40.0f * lwp_pbl, 40.0f);
+    float b_rad = 1.6e-3f * ((u_brad < 1.0e-3f) ? (u_brad * (1.0f - 0.5f * u_brad)) : (1.0f - exp(-u_brad)));
+    float b_eff = sfc_buoy + b_rad;
     float us_safe = max(u_star, 0.02f);
-    float b_sfc_nz = (fabs(sfc_buoy) < 1.0e-9f) ? 1.0e-9f : sfc_buoy;
+    float b_sfc_nz = (fabs(b_eff) < 1.0e-9f) ? 1.0e-9f : b_eff;
     float l_mo = -(us_safe * us_safe * us_safe) / (kappa_vk * b_sfc_nz);
-    float q_conv = (sfc_buoy > 0.0f) ? exp2((1.0f / 3.0f) * log2(sfc_buoy * l_t_col)) : 0.0f;
+    float q_conv = (b_eff > 0.0f) ? exp2((1.0f / 3.0f) * log2(b_eff * l_t_col)) : 0.0f;
     float af_ratio = (A1 * F1) / (A2 * F2);
     float inv_af_ratio = 1.0f / af_ratio;
 
@@ -8517,7 +8536,7 @@ kernel void crm_mynn_col_128(
         float pres = p_ref * arg * exner;
         float theta = thm / (1.0f + rv_ov_rd * qv);
         float temp = exner * theta;
-        float theta_l = no_sat_adj ? theta : (theta - (lv0 * qc + ls0 * qi) / (cp_d * exner));
+        float theta_l = theta - (lv0 * qc + ls0 * qi) / (cp_d * exner);
         float u_c = u_in[idx];
         float v_c = v_in[idx];
         float zc = z_c[dz_idx];
@@ -8553,7 +8572,8 @@ kernel void crm_mynn_col_128(
             float b_cond = (temp_int / theta_int) * dqsl;
             float c_cond = (1.0f + zvir * qn_int - (1.0f + zvir) * qc_int) * (theta_int * lv0 / (temp_int * cp_d)) - (1.0f + zvir) * theta_int;
 
-            float r_grid = (!no_sat_adj && qc_int > 1.0e-6f) ? 1.0f : 0.0f;
+            float r_sub = clamp((qn_int - 0.865f * qsl) / max(0.270f * qsl, 1.0e-7f), 0.0f, 1.0f);
+            float r_grid = max((qc_int > 1.0e-6f) ? 1.0f : 0.0f, r_sub);
             float beta_th0 = 1.0f + zvir * qn_int - (1.0f + zvir) * qc_int - 0.5f * r_grid * a_cond * b_cond * c_cond;
             float beta_q0 = zvir * theta_int + 0.5f * r_grid * a_cond * c_cond;
             float n2_init = (gravity / theta_int) * (beta_th0 * dthl_dz + beta_q0 * dqn_dz);
@@ -9729,7 +9749,8 @@ def run_scvt_fast_acoustic_metal(
             "uh_acc": torch.zeros_like(u0),
             "om_acc": torch.zeros_like(w0),
         }
-        _cache_put(_SCVT_WS_CACHE, key, ws)
+        if should_pin_gpu_workspace(dev, nz * n_cells):
+            _cache_put(_SCVT_WS_CACHE, key, ws)
 
     if accum_fluxes:
         ws["uh_acc"].zero_()

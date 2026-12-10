@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -464,6 +465,7 @@ def _save_restart_atomic(model: AOBAState, path: Path, *, extra: dict[str, Any] 
         ),
         "lightning_distill": (
             {
+                "lgt_version": 3,
                 "net_state": {k: v.detach().cpu() for k, v in model.lightning_distill.net.state_dict().items()},
                 "opt_state": _opt_state_to_cpu(getattr(model.lightning_distill, "opt", None)),
                 "slot_cell_ids": (
@@ -733,6 +735,7 @@ def _save_ossp_weights_snapshot(
         ),
         "lightning_distill": (
             {
+                "lgt_version": 3,
                 "net_state": {k: v.detach().cpu() for k, v in ld.net.state_dict().items()},
                 "steps_seen": int(ld.steps_seen),
                 "grad_updates": int(ld.grad_updates),
@@ -1067,6 +1070,9 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
         }
         if ckpt.get("ocn_flux_accum") is not None and not needs_hremap:
             model.ocn_flux_accum = _tensor_tree_to_device(ckpt["ocn_flux_accum"], device)
+            _l_dev = (model.ocn_mesh if model.ocn_mesh is not None else model.mesh).area_cell.device
+            if isinstance(model.ocn_flux_accum.get("langmuir"), torch.Tensor):
+                model.ocn_flux_accum["langmuir"] = model.ocn_flux_accum["langmuir"].to(device=_l_dev)
         else:
             model.ocn_flux_accum.clear()
             model.ocn_flux_accum["count"] = 0
@@ -1343,13 +1349,14 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
     # Build ocean horizontal remap index when ocean mesh changed (or transitioning from unified -> high-res ocean)
     ocn_mesh_act = model.ocn_mesh if model.ocn_mesh is not None else model.mesh
     ocn_sfc_act = model.ocn_sfc if model.ocn_sfc is not None else model.sfc
+    ocn_dev = ocn_mesh_act.area_cell.device
     ocn_nc_new = int(ocn_mesh_act.n_cells)
     ck_ocn_sfc = ckpt.get("ocn_sfc")
     if model.ocn_sfc is not None:
         src_sfc = ck_ocn_sfc if ck_ocn_sfc is not None else ckpt["sfc"]
         src_n_ocn = int(src_sfc["t_ocean_ml"].shape[-1])
         if src_n_ocn == ocn_nc_new:
-            _restore_surface(model.ocn_sfc, src_sfc, device)
+            _restore_surface(model.ocn_sfc, src_sfc, ocn_dev)
         else:
             src_xyz = mesh_coords.get("ocn_xyz") if ck_ocn_sfc is not None else old_atm_xyz
             if src_xyz is None or int(src_xyz.shape[0]) != src_n_ocn:
@@ -1359,7 +1366,7 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
             ocn_sfc_h_idx = _build_surface_aware_remap_idx(
                 src_xyz, src_sfc.get("surf_type"), ocn_mesh_act.xyz_cell.cpu(), ocn_mesh_act.surf_type.cpu()
             )
-            _restore_surface(model.ocn_sfc, src_sfc, device, h_idx=ocn_sfc_h_idx, n_old=src_n_ocn)
+            _restore_surface(model.ocn_sfc, src_sfc, ocn_dev, h_idx=ocn_sfc_h_idx, n_old=src_n_ocn)
 
     # 4. 1.5-layer Ekman-SW ocean state (`model.ocn`)
     if not needs_hremap:
@@ -1376,6 +1383,9 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
 
     # 5. 3D OGCM (+ BGC + EVP-ITD sea ice) with universal (ocean_glevel, ocean_nz) remapping
     if model.ogcm is not None:
+        from contextlib import nullcontext
+
+        _ocn_ctx = torch.cuda.device(ocn_dev) if ocn_dev.type == "cuda" else nullcontext()
         ck_og = ckpt.get("ogcm")
         ck_og_nc = int(ck_og["eta"].shape[0]) if (ck_og is not None and "eta" in ck_og and isinstance(ck_og["eta"], torch.Tensor)) else -1
         ck_og_nz = int(ck_og.get("nz_ocn", -1)) if ck_og is not None else -1
@@ -1394,14 +1404,15 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
                     if v is not None and sub_target is not None:
                         sub_items = v.items() if isinstance(v, dict) else v.__dict__.items()
                         for bk, bv in sub_items:
-                            setattr(sub_target, bk, bv.to(device=device) if isinstance(bv, torch.Tensor) else bv)
+                            setattr(sub_target, bk, bv.to(device=ocn_dev) if isinstance(bv, torch.Tensor) else bv)
                     continue
-                setattr(model.ogcm, k, v.to(device=device) if isinstance(v, torch.Tensor) else v)
+                setattr(model.ogcm, k, v.to(device=ocn_dev) if isinstance(v, torch.Tensor) else v)
             model.ogcm.temp.clamp_(min=C.T_FREEZE_OCEAN, max=313.15)
             wet0_mask = model.ogcm.wet_c[0] > 0.5
             ocn_sfc_act.t_ocean_ml = torch.where(wet0_mask, model.ogcm.temp[0], ocn_sfc_act.t_ocean_ml)
             ocn_sfc_act.t_ocean_ml.clamp_(min=C.T_FREEZE_OCEAN, max=313.15)
-            ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
+            with _ocn_ctx:
+                ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
         elif ck_og is not None and "temp" in ck_og and "sal" in ck_og and ck_og_nc > 0 and ck_og_nz > 0:
             _h0_old = float(ck_og["z_c"][0].item()) * 2.0 if (isinstance(ck_og.get("z_c"), torch.Tensor) and ck_og["z_c"].numel() > 0) else -1.0
             _h0_new = float(model.ogcm.z_c[0].item()) * 2.0
@@ -1435,14 +1446,14 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
 
             model.ogcm.temp = _remap_ocean_3d_field(
                 ck_og["temp"], wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=271.15, vmax=315.0
-            ).to(device=device)
+            ).to(device=ocn_dev)
             model.ogcm.sal = _remap_ocean_3d_field(
                 ck_og["sal"], wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=5.0, vmax=45.0
-            ).to(device=device)
+            ).to(device=ocn_dev)
             if isinstance(ck_og.get("sal_init"), torch.Tensor):
                 model.ogcm.sal_init = _remap_ocean_3d_field(
                     ck_og["sal_init"], wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=5.0, vmax=45.0
-                ).to(device=device)
+                ).to(device=ocn_dev)
             else:
                 model.ogcm.sal_init = model.ogcm.sal.clone()
             # Zero currents, SSH, and Kahan residuals for clean geostrophic spinup on the new bathymetry
@@ -1455,9 +1466,9 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
             model.ogcm.t_comp.zero_()
             model.ogcm.s_comp.zero_()
             if isinstance(ck_og.get("eta_eustatic_m_t"), torch.Tensor) and model.ogcm.eta_eustatic_m_t is not None:
-                model.ogcm.eta_eustatic_m_t.copy_(ck_og["eta_eustatic_m_t"].reshape(1).to(device=device, dtype=model.ogcm.eta_eustatic_m_t.dtype))
+                model.ogcm.eta_eustatic_m_t.copy_(ck_og["eta_eustatic_m_t"].reshape(1).to(device=ocn_dev, dtype=model.ogcm.eta_eustatic_m_t.dtype))
             if isinstance(ck_og.get("eta_eustatic_comp_t"), torch.Tensor) and model.ogcm.eta_eustatic_comp_t is not None:
-                model.ogcm.eta_eustatic_comp_t.copy_(ck_og["eta_eustatic_comp_t"].reshape(1).to(device=device, dtype=model.ogcm.eta_eustatic_comp_t.dtype))
+                model.ogcm.eta_eustatic_comp_t.copy_(ck_og["eta_eustatic_comp_t"].reshape(1).to(device=ocn_dev, dtype=model.ogcm.eta_eustatic_comp_t.dtype))
             if isinstance(model.ogcm.m_seaice_prev, torch.Tensor):
                 model.ogcm.m_seaice_prev = ocn_sfc_act.m_seaice.clone()
             model.ogcm.swe_seaice_prev = ocn_sfc_act.swe_seaice.clone()
@@ -1504,31 +1515,33 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
                         rm_bgc = _remap_ocean_3d_field(
                             bv, wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=0.0
                         )
-                        setattr(model.ogcm.bgc, bk, rm_bgc.to(device=device))
+                        setattr(model.ogcm.bgc, bk, rm_bgc.to(device=ocn_dev))
                     elif bv.ndim == 1 and int(bv.shape[0]) == ck_og_nc:
                         rm_1d = bv.cpu().index_select(0, og_h_idx) if og_h_idx is not None else bv.cpu()
-                        setattr(model.ogcm.bgc, bk, (rm_1d * wet0_mask.cpu().to(rm_1d.dtype)).to(device=device))
+                        setattr(model.ogcm.bgc, bk, (rm_1d * wet0_mask.cpu().to(rm_1d.dtype)).to(device=ocn_dev))
 
             # Re-sync EVP-ITD sea-ice categories cleanly from the already-remapped `ocn_sfc_act.m_seaice`
-            if bool(model.cfg.enable_seaice_evp_itd):
-                from aoba.seaice_evp import init_seaice_evp_state
+            with _ocn_ctx:
+                if bool(model.cfg.enable_seaice_evp_itd):
+                    from aoba.seaice_evp import init_seaice_evp_state
 
-                model.ogcm.seaice_evp = init_seaice_evp_state(ocn_sfc_act, ocn_mesh_act)
-            ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
+                    model.ogcm.seaice_evp = init_seaice_evp_state(ocn_sfc_act, ocn_mesh_act)
+                ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
         else:
             from aoba.ocean_ogcm import init_ogcm_state
 
-            model.ogcm = init_ogcm_state(
-                ocn_sfc_act, ocn_mesh_act, nz_ocn=model.cfg.ocean_nz, grid_mode=getattr(model.cfg, "ocean_grid_mode", "c")
-            )
-            if bool(model.cfg.enable_ocean_bgc):
-                from aoba.ocean_bgc import init_ocean_bgc_state
+            with _ocn_ctx:
+                model.ogcm = init_ogcm_state(
+                    ocn_sfc_act, ocn_mesh_act, nz_ocn=model.cfg.ocean_nz, grid_mode=getattr(model.cfg, "ocean_grid_mode", "c")
+                )
+                if bool(model.cfg.enable_ocean_bgc):
+                    from aoba.ocean_bgc import init_ocean_bgc_state
 
-                model.ogcm.bgc = init_ocean_bgc_state(model.ogcm.wet_c, model.ogcm.h_c, model.ogcm.z_c, ocn_mesh_act.area_cell)
-            if bool(model.cfg.enable_seaice_evp_itd):
-                from aoba.seaice_evp import init_seaice_evp_state
+                    model.ogcm.bgc = init_ocean_bgc_state(model.ogcm.wet_c, model.ogcm.h_c, model.ogcm.z_c, ocn_mesh_act.area_cell)
+                if bool(model.cfg.enable_seaice_evp_itd):
+                    from aoba.seaice_evp import init_seaice_evp_state
 
-                model.ogcm.seaice_evp = init_seaice_evp_state(ocn_sfc_act, ocn_mesh_act)
+                    model.ogcm.seaice_evp = init_seaice_evp_state(ocn_sfc_act, ocn_mesh_act)
     elif model.ogcm is None and ckpt.get("ogcm") is not None:
         from aoba.surface import SURF_OCEAN
 
@@ -1557,6 +1570,8 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
         ck_riv = ckpt["river"]
         if not needs_hremap:
             for k, v in ck_riv.items():
+                if k in _STATIC_RIVER_KEYS:
+                    continue
                 if hasattr(model.river, k):
                     setattr(model.river, k, v.to(device=device) if isinstance(v, torch.Tensor) else v)
         else:
@@ -1579,6 +1594,8 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
         ck_lk = ckpt["lakes"]
         if not needs_hremap:
             for k, v in ck_lk.items():
+                if k in _STATIC_LAKE_KEYS:
+                    continue
                 if hasattr(model.lakes, k):
                     setattr(model.lakes, k, v.to(device=device) if isinstance(v, torch.Tensor) else v)
         else:
@@ -1594,7 +1611,12 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
                 if isinstance(v, torch.Tensor) and int(v.shape[0]) == nc_old and hasattr(model.lakes, k):
                     setattr(model.lakes, k, _remap_horizontal_tensor(v.cpu(), atm_h_idx, nc_old).to(device=device))
             model.lakes.h_ml = torch.minimum(model.lakes.h_ml, torch.clamp(model.lakes.h_cap, min=1.0))
-        model.lakes.v_lake_m3 = torch.minimum(torch.clamp(model.lakes.v_lake_m3, min=0.0), model.lakes.v_cap_m3)
+        v_raw_lk = torch.clamp(model.lakes.v_lake_m3, min=0.0)
+        v_clamped_lk = torch.minimum(v_raw_lk, model.lakes.v_cap_m3)
+        if not needs_hremap and model.river is not None:
+            v_excess_lk = torch.clamp(v_raw_lk - v_clamped_lk, min=0.0)
+            model.river.storage_kg = model.river.storage_kg + v_excess_lk * 1000.0
+        model.lakes.v_lake_m3 = v_clamped_lk
         update_lake_hypsometry(model.lakes, model.mesh.area_cell)
 
     # 7b. Explicit bulk lightning charge state & optional OSSP lightning distillation head
@@ -1644,7 +1666,11 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
         ck_ld = ckpt["lightning_distill"]
         if getattr(model, "lightning_distill", None) is None:
             model.lightning_distill = init_lightning_self_distill_state(device=device)
-        ck_net = ck_ld.get("net_state")
+        if int(ck_ld.get("lgt_version", 1)) != 3:
+            print("  [RESTART] Resetting lightning_distill student weights for lgt_version=3 calibration.")
+            ck_net = None
+        else:
+            ck_net = ck_ld.get("net_state")
         cur_w = model.lightning_distill.net.fc_in.weight
         ck_w = ck_net.get("fc_in.weight") if isinstance(ck_net, dict) else None
         ld_dim_match = isinstance(ck_w, torch.Tensor) and tuple(ck_w.shape) == tuple(cur_w.shape)
@@ -1865,17 +1891,20 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
                 setattr(model.water_isotopes, k, vh.to(device=device))
 
     if ckpt.get("ocean_waves") is not None and bool(getattr(model.cfg, "enable_wave_coupling", False)):
+        from contextlib import nullcontext
         from aoba.ocean_waves import init_ocean_wave_state
 
         w_mesh_act = model.ocn_mesh if model.ocn_mesh is not None else model.mesh
+        w_dev = w_mesh_act.area_cell.device
         if getattr(model, "ocean_waves", None) is None:
-            model.ocean_waves = init_ocean_wave_state(w_mesh_act.n_cells, device=device, dtype=model.atmos.q_n.dtype)
+            with (torch.cuda.device(w_dev) if w_dev.type == "cuda" else nullcontext()):
+                model.ocean_waves = init_ocean_wave_state(w_mesh_act.n_cells, device=w_dev, dtype=model.atmos.q_n.dtype)
         ck_ow = ckpt["ocean_waves"]
         ck_ow_nc = int(ck_ow["hs_m"].shape[0]) if isinstance(ck_ow.get("hs_m"), torch.Tensor) else -1
         if ck_ow_nc == int(w_mesh_act.n_cells):
             for k, v in ck_ow.items():
                 if hasattr(model.ocean_waves, k):
-                    setattr(model.ocean_waves, k, v.to(device=device) if isinstance(v, torch.Tensor) else v)
+                    setattr(model.ocean_waves, k, v.to(device=w_dev) if isinstance(v, torch.Tensor) else v)
         elif ck_ow_nc > 0:
             from aoba.scvt_mesh import build_scvt_mesh
 
@@ -1897,7 +1926,7 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
                 if not isinstance(v, torch.Tensor):
                     setattr(model.ocean_waves, k, v)
                 elif v.ndim == 1 and int(v.shape[0]) == ck_ow_nc:
-                    setattr(model.ocean_waves, k, _remap_horizontal_tensor(v.cpu(), ow_idx, ck_ow_nc).to(device=device))
+                    setattr(model.ocean_waves, k, _remap_horizontal_tensor(v.cpu(), ow_idx, ck_ow_nc).to(device=w_dev))
 
     if ckpt.get("maml_land") is not None and (
         bool(getattr(model.cfg, "enable_maml_subgrid_topo", False))
@@ -2186,7 +2215,11 @@ def _load_ocean_only_restart_into_model(model: AOBAState, path: Path, device: to
             old_atm_xyz, old_atm_st, model.mesh.xyz_cell.cpu(), model.mesh.surf_type.cpu()
         )
 
-    def _copy_ocean_sfc_fields(dst_sfc, src_dict: dict[str, Any], h_idx: torch.Tensor | None, n_src: int, n_sub_new: int = 1) -> None:
+    ocn_mesh_act = model.ocn_mesh if model.ocn_mesh is not None else model.mesh
+    ocn_sfc_act = model.ocn_sfc if model.ocn_sfc is not None else model.sfc
+    ocn_dev = ocn_mesh_act.area_cell.device
+
+    def _copy_ocean_sfc_fields(dst_sfc, src_dict: dict[str, Any], h_idx: torch.Tensor | None, n_src: int, n_sub_new: int = 1, dst_dev: torch.device = ocn_dev) -> None:
         for k in _OCEAN_SFC_KEYS:
             if k not in src_dict or not hasattr(dst_sfc, k):
                 continue
@@ -2194,15 +2227,13 @@ def _load_ocean_only_restart_into_model(model: AOBAState, path: Path, device: to
             if not isinstance(v, torch.Tensor):
                 continue
             if h_idx is not None or n_sub_new != 1:
-                rem = _remap_horizontal_tensor(v.cpu(), h_idx, n_src, 1, n_sub_new).to(device=device)
+                rem = _remap_horizontal_tensor(v.cpu(), h_idx, n_src, 1, n_sub_new).to(device=dst_dev)
             else:
-                rem = v.to(device=device)
+                rem = v.to(device=dst_dev)
             tgt = getattr(dst_sfc, k)
             if isinstance(tgt, torch.Tensor) and tgt.shape == rem.shape:
                 setattr(dst_sfc, k, rem)
 
-    ocn_mesh_act = model.ocn_mesh if model.ocn_mesh is not None else model.mesh
-    ocn_sfc_act = model.ocn_sfc if model.ocn_sfc is not None else model.sfc
     ocn_nc_new = int(ocn_mesh_act.n_cells)
     ck_ocn_sfc = ckpt.get("ocn_sfc")
     is_offline_ocn_sfc = (ck_ocn_sfc is None) and (not has_atm_in_ck) and (ckpt.get("ogcm") is not None)
@@ -2246,6 +2277,9 @@ def _load_ocean_only_restart_into_model(model: AOBAState, path: Path, device: to
 
     # 3. 3D OGCM (+ BGC + EVP-ITD sea ice) with universal (ocean_glevel, ocean_nz) remapping
     if model.ogcm is not None:
+        from contextlib import nullcontext
+
+        _ocn_ctx = torch.cuda.device(ocn_dev) if ocn_dev.type == "cuda" else nullcontext()
         ck_og = ckpt.get("ogcm")
         ck_og_nc = int(ck_og["eta"].shape[0]) if (ck_og is not None and "eta" in ck_og and isinstance(ck_og["eta"], torch.Tensor)) else -1
         ck_og_nz = int(ck_og.get("nz_ocn", -1)) if ck_og is not None else -1
@@ -2258,14 +2292,15 @@ def _load_ocean_only_restart_into_model(model: AOBAState, path: Path, device: to
                     if v is not None and sub_target is not None:
                         sub_items = v.items() if isinstance(v, dict) else v.__dict__.items()
                         for bk, bv in sub_items:
-                            setattr(sub_target, bk, bv.to(device=device) if isinstance(bv, torch.Tensor) else bv)
+                            setattr(sub_target, bk, bv.to(device=ocn_dev) if isinstance(bv, torch.Tensor) else bv)
                     continue
-                setattr(model.ogcm, k, v.to(device=device) if isinstance(v, torch.Tensor) else v)
+                setattr(model.ogcm, k, v.to(device=ocn_dev) if isinstance(v, torch.Tensor) else v)
             model.ogcm.temp.clamp_(min=C.T_FREEZE_OCEAN, max=313.15)
             wet0_mask = model.ogcm.wet_c[0] > 0.5
             ocn_sfc_act.t_ocean_ml = torch.where(wet0_mask, model.ogcm.temp[0], ocn_sfc_act.t_ocean_ml)
             ocn_sfc_act.t_ocean_ml.clamp_(min=C.T_FREEZE_OCEAN, max=313.15)
-            ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
+            with _ocn_ctx:
+                ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
             print(f"  [Ocean-Only Restart] Restored 3D OGCM (nc={ocn_nc_new}, nz={model.ogcm.nz_ocn}) + sea ice; atmosphere/land kept fresh.", flush=True)
         elif ck_og is not None and "temp" in ck_og and "sal" in ck_og and ck_og_nc > 0 and ck_og_nz > 0:
             print(
@@ -2298,14 +2333,14 @@ def _load_ocean_only_restart_into_model(model: AOBAState, path: Path, device: to
 
             model.ogcm.temp = _remap_ocean_3d_field(
                 ck_og["temp"], wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=271.15, vmax=315.0
-            ).to(device=device)
+            ).to(device=ocn_dev)
             model.ogcm.sal = _remap_ocean_3d_field(
                 ck_og["sal"], wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=5.0, vmax=45.0
-            ).to(device=device)
+            ).to(device=ocn_dev)
             if isinstance(ck_og.get("sal_init"), torch.Tensor):
                 model.ogcm.sal_init = _remap_ocean_3d_field(
                     ck_og["sal_init"], wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=5.0, vmax=45.0
-                ).to(device=device)
+                ).to(device=ocn_dev)
             else:
                 model.ogcm.sal_init = model.ogcm.sal.clone()
             model.ogcm.u_edge.zero_()
@@ -2317,9 +2352,9 @@ def _load_ocean_only_restart_into_model(model: AOBAState, path: Path, device: to
             model.ogcm.t_comp.zero_()
             model.ogcm.s_comp.zero_()
             if isinstance(ck_og.get("eta_eustatic_m_t"), torch.Tensor) and model.ogcm.eta_eustatic_m_t is not None:
-                model.ogcm.eta_eustatic_m_t.copy_(ck_og["eta_eustatic_m_t"].reshape(1).to(device=device, dtype=model.ogcm.eta_eustatic_m_t.dtype))
+                model.ogcm.eta_eustatic_m_t.copy_(ck_og["eta_eustatic_m_t"].reshape(1).to(device=ocn_dev, dtype=model.ogcm.eta_eustatic_m_t.dtype))
             if isinstance(ck_og.get("eta_eustatic_comp_t"), torch.Tensor) and model.ogcm.eta_eustatic_comp_t is not None:
-                model.ogcm.eta_eustatic_comp_t.copy_(ck_og["eta_eustatic_comp_t"].reshape(1).to(device=device, dtype=model.ogcm.eta_eustatic_comp_t.dtype))
+                model.ogcm.eta_eustatic_comp_t.copy_(ck_og["eta_eustatic_comp_t"].reshape(1).to(device=ocn_dev, dtype=model.ogcm.eta_eustatic_comp_t.dtype))
             if isinstance(model.ogcm.m_seaice_prev, torch.Tensor):
                 model.ogcm.m_seaice_prev = ocn_sfc_act.m_seaice.clone()
             model.ogcm.swe_seaice_prev = ocn_sfc_act.swe_seaice.clone()
@@ -2357,15 +2392,16 @@ def _load_ocean_only_restart_into_model(model: AOBAState, path: Path, device: to
                         rm_bgc = _remap_ocean_3d_field(
                             bv, wet_old, z_old_ocn, z_new_ocn, og_h_idx, model.ogcm.wet_c, vmin=0.0
                         )
-                        setattr(model.ogcm.bgc, bk, rm_bgc.to(device=device))
+                        setattr(model.ogcm.bgc, bk, rm_bgc.to(device=ocn_dev))
                     elif bv.ndim == 1 and int(bv.shape[0]) == ck_og_nc:
                         rm_1d = bv.cpu().index_select(0, og_h_idx) if og_h_idx is not None else bv.cpu()
-                        setattr(model.ogcm.bgc, bk, (rm_1d * wet0_mask.cpu().to(rm_1d.dtype)).to(device=device))
-            if bool(model.cfg.enable_seaice_evp_itd):
-                from aoba.seaice_evp import init_seaice_evp_state
+                        setattr(model.ogcm.bgc, bk, (rm_1d * wet0_mask.cpu().to(rm_1d.dtype)).to(device=ocn_dev))
+            with _ocn_ctx:
+                if bool(model.cfg.enable_seaice_evp_itd):
+                    from aoba.seaice_evp import init_seaice_evp_state
 
-                model.ogcm.seaice_evp = init_seaice_evp_state(ocn_sfc_act, ocn_mesh_act)
-            ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
+                    model.ogcm.seaice_evp = init_seaice_evp_state(ocn_sfc_act, ocn_mesh_act)
+                ensure_ogcm_grid_state(ocn_mesh_act, model.ogcm, getattr(model.cfg, "ocean_grid_mode", "c"))
 
     # 4. Sync restarted SST / sea-ice onto host surface (`model.sfc` & `model.sfc_sub`) for step-0 coupling
     if model.ocn_sfc is not None and model.ocn_coupler is not None:
@@ -2496,7 +2532,8 @@ def _build_monthly_mean_xarray(
         # Complete-optimality EEO vegetation & cloud/sea-ice diagnostics for spin-up & paper verification
         "h_canopy": "m", "f_evg": "1", "f_c4": "1", "s_root_cap": "kg m-2",
         "vcmax25": "umol m-2 s-1", "chi_leaf": "1",
-        "clt": "%", "lwp": "kg m-2", "iwp": "kg m-2", "prw": "kg m-2",
+        "clt": "%", "cll": "%", "clm": "%", "clh": "%",
+        "lwp": "kg m-2", "iwp": "kg m-2", "prw": "kg m-2",
         "siconc": "%", "sithick": "m",
         "tau_ngwd_col": "Pa", "tau_ogwd_col": "Pa",
         # Material cycles: terrestrial C/N, aerosols/dust, isotopes, trace gases, lightning/TLEs
@@ -2510,10 +2547,11 @@ def _build_monthly_mean_xarray(
         "aod_ss": "1", "aod_so4": "1", "aod_bc": "1", "aod_oc": "1",
         "ccn_aero_m3": "m-3", "dust_col_kgm2": "kg m-2",
         "emis_ss_kgm2s": "kg m-2 s-1", "emis_so4_kgm2s": "kg m-2 s-1",
-        "o3_sfc_ppbv": "ppbv", "o3_drydep": "kg m-2 s-1",
+        "o3_sfc_ppbv": "ppbv", "o3_tropo_du": "DU", "o3_drydep": "kg m-2 s-1",
         "co2_sfc_ppmv": "ppmv",
         "d18o_precip_permil": "permil", "d18o_snow_permil": "permil",
-        "f_wetland": "1", "f_lake": "1", "weath_alk_flux": "mol m-2 s-1",
+        "f_wetland": "1", "f_lake": "1", "h_lake": "m", "weath_alk_flux": "mol m-2 s-1",
+        "t_sfc_sub_std": "K", "lai_sub_std": "m2 m-2", "lai_sub_max": "m2 m-2",
         "flash_tot_rate": "fl m-2 s-1", "flash_cg_rate": "fl m-2 s-1",
         "sprite_rate": "sprites m-2 s-1", "elves_rate": "elves m-2 s-1", "nlc_frac": "1",
     }
@@ -2522,6 +2560,8 @@ def _build_monthly_mean_xarray(
         "ocn_sss": "psu",
         "ocn_h_bl": "m",
         "ocn_chl_sfc": "mg m-3",
+        "ocn_chl_dcm_max": "mg m-3",
+        "ocn_chl_dcm_depth": "m",
         "ocn_intpp": "mol C m-2 s-1",
         "ocn_epc100": "mol C m-2 s-1",
         "ocn_fgco2": "mol C m-2 s-1",
@@ -2980,11 +3020,16 @@ def _write_live_preview_atomic(
     lwp_gm2 = (model.crm.rho_d * torch.clamp(model.crm.q_c, min=0.0) * dz_c4).sum(dim=0).mean(dim=(-2, -1)) * 1.0e3
     iwp_gm2 = (model.crm.rho_d * torch.clamp(model.crm.q_i, min=0.0) * dz_c4).sum(dim=0).mean(dim=(-2, -1)) * 1.0e3
 
-    # Lowest-layer wind vector (u10_u, u10_v) & speed [m s^-1] + significant wave height H_s [m]
+    # Lowest-layer wind for wave-height diagnostic + 850 hPa (~1.5 km) wind vector (u850_u, u850_v) for GUI streamlines
     u_prev_all, v_prev_all = get_atmos_cell_winds(mesh, model.atmos)
-    u10_u = u_prev_all[0]
-    u10_v = v_prev_all[0]
-    u10_ms = torch.sqrt(torch.clamp(u10_u * u10_u + u10_v * u10_v, min=0.0))
+    u_sfc_ms = torch.sqrt(torch.clamp(u_prev_all[0] * u_prev_all[0] + v_prev_all[0] * v_prev_all[0], min=0.0))
+    k_850 = getattr(mesh, "_live_preview_k_850", None)
+    if k_850 is None:
+        k_850 = int(torch.argmin(torch.abs(model.vgrid.zeta_c - 1500.0)).item())
+        mesh._live_preview_k_850 = k_850
+    u850_u = u_prev_all[k_850]
+    u850_v = v_prev_all[k_850]
+    u850_ms = torch.sqrt(torch.clamp(u850_u * u850_u + u850_v * u850_v, min=0.0))
     # Upper-tropospheric jet stream / westerlies (~250 hPa / ~10 km)
     k_jet = getattr(mesh, "_live_preview_k_jet", None)
     if k_jet is None:
@@ -2997,9 +3042,9 @@ def _write_live_preview_atomic(
         if hs_raw.shape[0] == mesh.n_cells:
             wave_hs_m = torch.clamp(hs_raw, min=0.0, max=15.0)
         else:
-            wave_hs_m = torch.clamp(0.0246 * u10_ms * u10_ms, min=0.0, max=12.0) * (mesh.surf_type == SURF_OCEAN).to(u10_ms.dtype)
+            wave_hs_m = torch.clamp(0.0246 * u_sfc_ms * u_sfc_ms, min=0.0, max=12.0) * (mesh.surf_type == SURF_OCEAN).to(u_sfc_ms.dtype)
     else:
-        wave_hs_m = torch.clamp(0.0246 * u10_ms * u10_ms, min=0.0, max=12.0) * (mesh.surf_type == SURF_OCEAN).to(u10_ms.dtype)
+        wave_hs_m = torch.clamp(0.0246 * u_sfc_ms * u_sfc_ms, min=0.0, max=12.0) * (mesh.surf_type == SURF_OCEAN).to(u_sfc_ms.dtype)
 
     # Exact solar declination & subsolar longitude for Himawari solar incidence angle
     cal_dt = model.calendar.date_at(model.sim_time_sec)
@@ -3033,9 +3078,12 @@ def _write_live_preview_atomic(
         "h_ice": h_ice,
         "sst_c": sst_c_host,
         "seaice_frac": seaice_host,
-        "u10_ms": u10_ms,
-        "u10_u": u10_u,
-        "u10_v": u10_v,
+        "u850_ms": u850_ms,
+        "u850_u": u850_u,
+        "u850_v": u850_v,
+        "u10_ms": u850_ms,
+        "u10_u": u850_u,
+        "u10_v": u850_v,
         "u250_u": u250_u,
         "u250_v": u250_v,
         "lwp_gm2": lwp_gm2,
@@ -3411,6 +3459,12 @@ def main() -> None:
     parser.add_argument("--co2-scenario", type=str, default=None, help="CO2 scenario key (e.g. obs_historical_noaa, cmip6_ssp245)")
     parser.add_argument("--out-dir", type=str, default="")
     parser.add_argument("--device", type=str, default="")
+    parser.add_argument(
+        "--ocean-device",
+        type=str,
+        default=None,
+        help="Override [forcing].ocean_device ('same', 'auto', 'cuda:1', 'cuda:0', or 'cpu')",
+    )
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument(
         "--reset-ossp",
@@ -3457,6 +3511,8 @@ def main() -> None:
         cfg.atmos_grid_mode = normalize_atmos_grid_mode(args.atmos_grid_mode)
     if args.ocean_grid_mode is not None:
         cfg.ocean_grid_mode = normalize_ocean_grid_mode(args.ocean_grid_mode)
+    if args.ocean_device is not None:
+        cfg.ocean_device = str(args.ocean_device).strip()
     if args.co2_ppmv is not None:
         cfg.co2_ppmv = args.co2_ppmv
         if args.co2_mode is None:
@@ -3499,6 +3555,10 @@ def main() -> None:
         else dev
     )
     opt = resolve_runtime_chunks(cfg, device=dev, hw=hw)
+    from aoba.coupled_model import resolve_ocean_device
+
+    ocn_dev_resolved = resolve_ocean_device(cfg, dev)
+    ocn_banner = f" | Ocean@{ocn_dev_resolved} (g{cfg.ocean_glevel if int(cfg.ocean_glevel) > 0 else cfg.glevel})" if ocn_dev_resolved != dev else ""
 
     out_root = Path(out_dir_str).expanduser() if out_dir_str else get_output_dir(f"glevel{cfg.glevel}_{years}yr")
     out_root.mkdir(parents=True, exist_ok=True)
@@ -3508,7 +3568,7 @@ def main() -> None:
     print(f"[AOBA START] Output dir: {out_root.resolve()}{cfg_banner}", flush=True)
     print(
         f"Initializing AOBA Glevel-{cfg.glevel} ({cfg.crm_nx}x{cfg.crm_ny}, dx={cfg.crm_dx:.0f} m, "
-        f"nz={cfg.nz}, dt={cfg.dt_host:.0f} s, CO2={cfg.co2_mode}:{cfg.co2_scenario if cfg.co2_mode == 'scenario' else cfg.co2_ppmv}) on {dev} "
+        f"nz={cfg.nz}, dt={cfg.dt_host:.0f} s, CO2={cfg.co2_mode}:{cfg.co2_scenario if cfg.co2_mode == 'scenario' else cfg.co2_ppmv}) on {dev}{ocn_banner} "
         f"[{hw.chip_name}, {hw.gpu_cores} GPUc/SMs, {hw.device_mem_gb:.1f}GB VRAM "
         f"(est resident={opt['resident_gb']:.2f}GB headroom={opt['headroom_gb']:.2f}GB), kernels={gpu_kern} | "
         f"chunks crm={cfg.crm_col_chunk} rad={cfg.rad_col_chunk}]...",
@@ -3809,6 +3869,24 @@ def main() -> None:
         ):
             if p.exists():
                 shutil.rmtree(p)
+
+    stop_requested_reason: list[str] = []
+
+    def _on_stop_signal(signum: int, _frame: Any) -> None:
+        if not stop_requested_reason:
+            try:
+                sig_name = signal.Signals(signum).name
+            except Exception:
+                sig_name = f"sig{signum}"
+            stop_requested_reason.append(sig_name)
+        if signum == signal.SIGINT:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_stop_signal)
+        except Exception:
+            pass
 
     stop_by_end_date = False
     for year in range(start_year, years + 1):
@@ -4283,7 +4361,11 @@ def main() -> None:
                 or (m_idx + 1 < len(mean_bounds) and step_in_yr >= mean_bounds[m_idx + 1])
             ):
                 sample: dict[str, torch.Tensor] = {}
+                pres_c = temp_c = None
+                if out_cfg.monthly_mean_include_2d or out_cfg.monthly_mean_include_3d:
+                    pres_c, _, temp_c = diagnose_pressure_temperature(model.atmos.rho_d, model.atmos.theta_m, model.atmos.q_v)
                 if out_cfg.monthly_mean_include_2d:
+                    assert pres_c is not None
                     rain = model.rad_cache.get("rain", torch.zeros_like(model.sfc.t_ocean_ml))
                     snow = model.rad_cache.get("snow", torch.zeros_like(model.sfc.t_ocean_ml))
                     evap = model.rad_cache.get("evap", torch.zeros_like(model.sfc.t_ocean_ml))
@@ -4296,11 +4378,21 @@ def main() -> None:
                     vcmax_m = (1.0 - fc4_m) * bio_m.vcmax25_c3 + fc4_m * bio_m.vcmax25_c4
                     chi_m = bio_m.chi_leaf if bio_m.chi_leaf is not None else torch.zeros_like(fc4_m)
                     dz_4m = model.atmos.dz_c[:, :, None, None]
-                    lwp_sub_m = (model.crm.rho_d * model.crm.q_c * dz_4m).sum(dim=0)
-                    iwp_sub_m = (model.crm.rho_d * model.crm.q_i * dz_4m).sum(dim=0)
+                    lwp_4d = model.crm.rho_d * model.crm.q_c * dz_4m
+                    qs_4m = model.crm.q_s if getattr(model.crm, "q_s", None) is not None else None
+                    iwp_4d = model.crm.rho_d * (model.crm.q_i + (0.5 * qs_4m if qs_4m is not None else 0.0)) * dz_4m
+                    lwp_sub_m = lwp_4d.sum(dim=0)
+                    iwp_sub_m = iwp_4d.sum(dim=0)
                     nc_m = model.mesh.n_cells
-                    # COSP ISCCP/MODIS optical-depth threshold tau ~ 0.30 (~2.0 g m^-2 condensate path; Bodas-Salcedo et al., 2011)
-                    clt_m = (((lwp_sub_m + iwp_sub_m) > 2.0e-3).to(olr_c.dtype).reshape(nc_m, -1).mean(dim=-1)) * 100.0
+                    # COSP ISCCP/MODIS/GOCCP visible optical-depth threshold tau > 0.30 (Bodas-Salcedo et al., 2011)
+                    tau_4d = 150.0 * lwp_4d + 38.0 * (model.crm.rho_d * model.crm.q_i * dz_4m)
+                    if qs_4m is not None:
+                        tau_4d = tau_4d + 6.5 * (model.crm.rho_d * qs_4m * dz_4m)
+                    clt_m = ((tau_4d.sum(dim=0) > 0.30).to(olr_c.dtype).reshape(nc_m, -1).mean(dim=-1)) * 100.0
+                    p4 = pres_c[: tau_4d.shape[0], :, None, None]
+                    cll_m = ((tau_4d.masked_fill(p4 <= 68000.0, 0.0).sum(dim=0) > 0.30).to(olr_c.dtype).reshape(nc_m, -1).mean(dim=-1)) * 100.0
+                    clm_m = ((tau_4d.masked_fill((p4 < 44000.0) | (p4 > 68000.0), 0.0).sum(dim=0) > 0.30).to(olr_c.dtype).reshape(nc_m, -1).mean(dim=-1)) * 100.0
+                    clh_m = ((tau_4d.masked_fill(p4 >= 44000.0, 0.0).sum(dim=0) > 0.30).to(olr_c.dtype).reshape(nc_m, -1).mean(dim=-1)) * 100.0
                     lwp_m = lwp_sub_m.reshape(nc_m, -1).mean(dim=-1)
                     iwp_m = iwp_sub_m.reshape(nc_m, -1).mean(dim=-1)
                     prw_m = (model.atmos.rho_d * model.atmos.q_v * model.atmos.dz_c).sum(dim=0)
@@ -4329,6 +4421,9 @@ def main() -> None:
                         "vcmax25": vcmax_m,
                         "chi_leaf": chi_m,
                         "clt": clt_m,
+                        "cll": cll_m,
+                        "clm": clm_m,
+                        "clh": clh_m,
                         "lwp": lwp_m,
                         "iwp": iwp_m,
                         "prw": prw_m,
@@ -4336,14 +4431,21 @@ def main() -> None:
                         "sithick": sithick_m,
                     })
                     if model.ogcm is not None:
+                        from aoba.ocean_ogcm import diagnose_ocean_mld_003
+
                         og = model.ogcm
                         sample["ocn_eta"] = og.eta
                         sample["ocn_sss"] = og.sal[0]
                         if og.h_bl is not None:
                             sample["ocn_h_bl"] = og.h_bl
+                        sample["ocn_mld"] = diagnose_ocean_mld_003(og)
                         if og.bgc is not None:
                             bg = og.bgc
                             sample["ocn_chl_sfc"] = bg.chl[0]
+                            chl_dcm_max, chl_dcm_idx = bg.chl.max(dim=0)
+                            z_lvl_abs = torch.abs(og.z_c) if hasattr(og, "z_c") and og.z_c is not None else (torch.cumsum(og.h_k, dim=0) - 0.5 * og.h_k)
+                            sample["ocn_chl_dcm_max"] = chl_dcm_max
+                            sample["ocn_chl_dcm_depth"] = z_lvl_abs.to(dtype=chl_dcm_max.dtype)[chl_dcm_idx]
                             sample["ocn_intpp"] = bg.intpp
                             sample["ocn_epc100"] = bg.epc100
                             sample["ocn_fgco2"] = bg.fgco2
@@ -4378,6 +4480,10 @@ def main() -> None:
                     if model.ozone is not None:
                         sample["o3_tco_du"] = model.ozone.tco_du
                         sample["o3_sfc_ppbv"] = model.ozone.o3_sfc_ppbv
+                        # Tropospheric column ozone (WMO/OMI-MLS 150 ppbv ozonopause below 100 hPa)
+                        dn_air_o3 = (model.atmos.rho_d * model.atmos.dz_c / 0.0289647) * 6.02214076e23 * 1.0e-4
+                        trop_mask = ((model.ozone.o3_vmr < 150.0e-9) & (pres_c > 10000.0)).to(model.ozone.o3_vmr.dtype)
+                        sample["o3_tropo_du"] = (model.ozone.o3_vmr * dn_air_o3 * trop_mask).sum(dim=0) / 2.6867e16
                     if model.land_carbon is not None:
                         lc_s = model.land_carbon
                         nc_lc = model.mesh.n_cells
@@ -4419,6 +4525,14 @@ def main() -> None:
                         sample["f_wetland"] = model.maml_land.f_wetland.reshape(model.mesh.n_cells, -1).mean(dim=-1)
                     if getattr(model, "lakes", None) is not None:
                         sample["f_lake"] = model.lakes.f_lake
+                        sample["h_lake"] = model.lakes.h_lake
+                    if model.sfc_sub is not None:
+                        ss_d = model.sfc_sub
+                        t_sub_2d = ss_d.t_ocean_ml.where(ss_d.surf_type == SURF_OCEAN, ss_d.t_canopy).reshape(nc_m, -1)
+                        lai_sub_2d = ss_d.bio.lai.reshape(nc_m, -1)
+                        sample["t_sfc_sub_std"] = t_sub_2d.std(dim=-1, unbiased=False)
+                        sample["lai_sub_std"] = lai_sub_2d.std(dim=-1, unbiased=False)
+                        sample["lai_sub_max"] = lai_sub_2d.max(dim=-1).values
                     if getattr(model, "weathering", None) is not None and model.weathering.alk_flux_mol_m2s is not None:
                         sample["weath_alk_flux"] = model.weathering.alk_flux_mol_m2s
                     _du_ng = model.rad_cache.get("_du_ngwd", None)
@@ -4437,8 +4551,8 @@ def main() -> None:
                         sample["h_ice"] = model.icesheet.h_ice
                         sample["z_topo_dyn"] = model.mesh.z_topo
                 if out_cfg.monthly_mean_include_3d:
+                    assert pres_c is not None and temp_c is not None
                     u_c, v_c = get_atmos_cell_winds(model.mesh, model.atmos)
-                    pres_c, _, temp_c = diagnose_pressure_temperature(model.atmos.rho_d, model.atmos.theta_m, model.atmos.q_v)
                     sample.update({
                         "temp": temp_c,
                         "pres": pres_c,
@@ -4998,15 +5112,15 @@ def main() -> None:
                         "snapshots",
                     )
 
-            cur_cal_month = model.calendar.date_at(model.sim_time_sec).month
-            if getattr(out_cfg, "restart_monthly", True) and cur_cal_month != prev_cal_month and step_in_yr < steps_per_year:
+            def _write_mid_restart() -> Path:
                 _flush_highfreq_buffers()
                 _flush_daily_mean_buffers()
                 _flush_shadow_csv()
                 _flush_live_preview_writer()
+                mid_p = y_dir / "restart_mid.pt"
                 _save_restart_atomic(
                     model,
-                    y_dir / "restart_mid.pt",
+                    mid_p,
                     extra={
                         "resume_step_in_yr": step_in_yr,
                         "resume_m_idx": m_idx,
@@ -5022,13 +5136,28 @@ def main() -> None:
                         "applied_config": applied_cfg_snapshot,
                     },
                 )
+                return mid_p
+
+            cur_cal_month = model.calendar.date_at(model.sim_time_sec).month
+            if getattr(out_cfg, "restart_monthly", True) and cur_cal_month != prev_cal_month and step_in_yr < steps_per_year:
+                mid_p = _write_mid_restart()
                 print(f"[Saved mid-year restart at {diag.date_str} (step {step_in_yr}/{steps_per_year})]", flush=True)
                 stop_flag = out_root / "STOP_AFTER_MONTH"
                 if stop_flag.exists():
                     stop_flag.unlink(missing_ok=True)
-                    print(f"[Graceful STOP_AFTER_MONTH requested; exiting cleanly after saving {y_dir / 'restart_mid.pt'}]", flush=True)
+                    print(f"[Graceful STOP_AFTER_MONTH requested; exiting cleanly after saving {mid_p}]", flush=True)
                     return
             prev_cal_month = cur_cal_month
+
+            if stop_requested_reason or (out_root / "STOP_NOW").exists():
+                (out_root / "STOP_NOW").unlink(missing_ok=True)
+                reason_lbl = stop_requested_reason[0] if stop_requested_reason else "STOP_NOW"
+                mid_p = _write_mid_restart()
+                print(
+                    f"[Graceful immediate stop ({reason_lbl}); exiting cleanly after saving {mid_p} (step {step_in_yr}/{steps_per_year})]",
+                    flush=True,
+                )
+                return
 
             if max_total_steps is not None and model.step_count >= max_total_steps:
                 stop_by_end_date = True

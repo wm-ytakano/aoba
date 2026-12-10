@@ -50,7 +50,7 @@ EVP_DELTA_MIN: float = 2.0e-9    # Strain-rate regularization floor Delta_min [s
 EVP_C_WATER: float = 5.5e-3      # Quadratic ice-ocean drag coefficient C_w [-]
 EVP_N_SUBCYCLES: int = 24        # Fast elastic EVP subcycles per host ocean step
 EVP_U_MAX_MS: float = 0.60       # Physical sea-ice speed safety cap [m s^-1]
-EVP_DIFF_H: float = 250.0        # Mild lateral diffusion [m^2 s^-1]
+EVP_DIFF_H: float = 40.0         # Weak lateral diffusion [m^2 s^-1] (preserves MIZ sharpness)
 
 
 @dataclass
@@ -251,8 +251,10 @@ def _sync_itd_from_total_mass(
     da0_lat = torch.minimum(dv_lat / 0.25, torch.where(has_ice, f_open, torch.ones_like(f_open)))
     a_new[0] = torch.clamp(a_new[0] + da0_lat, 0.0, 1.0) * is_ocn_f
     melt_ratio = torch.where(v_cat > 1.0e-7, torch.clamp(v_new / torch.clamp(v_cat, min=1.0e-7), 0.0, 1.0), torch.ones_like(v_cat))
-    a_new = torch.where(dv.unsqueeze(0) < 0.0, a_new * melt_ratio, a_new)
+    a_new = torch.where(dv.unsqueeze(0) < 0.0, a_new * torch.pow(melt_ratio, 0.18), a_new)
     a_new = torch.where(v_new > 1.0e-12, a_new, torch.zeros_like(a_new))
+    thin_cap = torch.clamp(v_new / 0.05, max=1.0)
+    a_new = torch.where((v_new > 1.0e-12) & (a_new > 1.0e-8) & (v_new / torch.clamp(a_new, min=1.0e-12) < 0.05), thin_cap, a_new)
     a_new = torch.where((v_new > 1.0e-12) & (a_new <= 1.0e-11), torch.clamp(v_new / 0.25, 1.0e-12, 1.0), a_new)
 
     # Exact category rebinning whenever thickness h_n = v_n / a_n crosses ITD_BOUNDS_M
@@ -312,7 +314,7 @@ def init_seaice_evp_state(sfc: SurfaceState, mesh) -> SeaIceEVPState:
     a_cat = torch.zeros((N_ITD_CAT, nc), device=dev, dtype=dtype)
     v_cat = torch.zeros((N_ITD_CAT, nc), device=dev, dtype=dtype)
     v_tot = torch.clamp(sfc.m_seaice / C.RHO_SEAICE, min=0.0) * is_ocean.to(dtype)
-    a_tot = torch.clamp(torch.clamp(sfc.m_seaice, min=0.0) / MC_SEAICE_CRIT, 0.0, 1.0) * is_ocean.to(dtype)
+    a_tot = torch.sqrt(torch.clamp(torch.clamp(sfc.m_seaice, min=0.0) / MC_SEAICE_CRIT, 0.0, 1.0)) * is_ocean.to(dtype)
     h_mean = v_tot / torch.clamp(a_tot, min=1.0e-5)
 
     # Place initial ice into its matching ITD thickness category

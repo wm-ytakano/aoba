@@ -459,12 +459,32 @@ def fct_advect_scvt_batch(
     uh_edge: torch.Tensor,
     omega_z: torch.Tensor,
     dt: float,
+    *,
+    max_batch: int | None = None,
 ) -> torch.Tensor:
     """Batched positive-definite SCVT Zalesak FCT over `[B, Nz, N_cells]`."""
     dx_min = getattr(mesh, "_dc_edge_min_m", None)
     if dx_min is None:
         dx_min = float(mesh.dc_edge.min().item())
         setattr(mesh, "_dc_edge_min_m", dx_min)
+    if q_batch.ndim == 3:
+        b_tot = int(q_batch.shape[0])
+        b_max = (
+            max(1, int(max_batch))
+            if max_batch is not None
+            else max(2, 160_000_000 // max(int(q_batch.shape[1]) * int(q_batch.shape[2]), 1))
+        )
+        if b_tot > b_max:
+            return torch.cat(
+                [
+                    fct_advect_scvt_batch(
+                        mesh, q_batch[b0 : min(b0 + b_max, b_tot)], mass_old, mass_new, uh_edge, omega_z, dt,
+                        max_batch=b_max,
+                    )
+                    for b0 in range(0, b_tot, b_max)
+                ],
+                dim=0,
+            )
     n_sub = max(1, int(math.ceil(dt * 150.0 / (0.85 * max(dx_min, 1.0)))))
     if q_batch.ndim == 3 and can_use_crm_metal(q_batch[0], max_nz=128):
         if n_sub == 1:
@@ -1078,11 +1098,11 @@ def _step_scvt_rk3_hevi_impl(
         setattr(mesh, "_dc_edge_min_m", dx_min)
     inv_dt = 1.0 / max(dt_dyn, 1.0)
     dx2 = dx_min * dx_min
-    # Weak 2nd-order divergence damping leaves synoptic baroclinic waves & Hadley/Ferrel circulation
-    # resolution-invariant from AG4 (480 km) to AG6+ (<=120 km), while 4th-order `c4_div` damps 2-dx noise.
+    # Low-order 2nd-order divergence damping preserves ITCZ convergence and Kelvin waves,
+    # while scale-selective 4th-order `c4_div` filters 2-dx acoustic/gravity-wave grid noise.
     c_div = resolve_c_div_coeff(dx2, inv_dt, nu_div_floor)
     c4_u = 0.0002 * inv_dt
-    c4_div = 0.0018 * inv_dt
+    c4_div = (0.0095 * inv_dt) if nu_div_floor > 0.0 else (0.0022 * inv_dt)
     c4_s = 0.0010 * inv_dt
 
     # Scale-normalized O(1) biharmonic operators (dx2 * del^2) prevent float32 underflow/overflow

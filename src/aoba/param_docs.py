@@ -251,16 +251,16 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Enable map-free wind-driven mineral dust emission, 3D FCT transport, radiative forcing, and INP coupling.",
     },
     "dust_emis_factor": {
-        "ja": "鉱物ダスト放出スケーリング係数 [kg s² m⁻⁵]。裸地摩擦速度 u* に比例するダスト光学的厚さを調整する。",
-        "en": "Global mineral dust emission scaling factor [kg s² m⁻⁵] controlling bare-soil dust aerosol optical depth.",
+        "ja": "鉱物ダスト放出スケーリング係数 [kg s² m⁻⁵]（既定 3.5×10⁻⁵）。裸地摩擦速度 u* に比例するダスト光学的厚さを調整する。",
+        "en": "Global mineral dust emission scaling factor [kg s² m⁻⁵] (default 3.5e-5) controlling bare-soil dust aerosol optical depth.",
     },
     "h_ml_ocean": {
         "ja": "1.5層エクマン海洋 (`ekman_sw`) の混合層厚、または 3D OGCM の基準海面混合層厚 [m]（既定 10 m）。",
         "en": "Ocean mixed-layer thickness [m] for `ekman_sw` or reference surface thickness scale for `ogcm_3d` (default 10 m).",
     },
     "ocean_mode": {
-        "ja": "海洋モデル選択: ogcm_3d(3次元多層OGCM・海底地形・塩分・GM90) / ekman_sw(高速1.5層浅水エクマン海洋) / prescribed_sst(AMIP 規定海面水温・海氷境界)。",
-        "en": "Ocean model selector: 'ogcm_3d' (3D multi-layer SCVT OGCM), 'ekman_sw' (fast 1.5-layer shallow-water Ekman), or 'prescribed_sst' (AMIP prescribed SST and sea ice).",
+        "ja": "モデル結合・海洋モード選択: ogcm_3d(大気・3D多層OGCM結合) / ekman_sw(大気・1.5層浅水エクマン結合) / prescribed_sst(AGCM大気単体: 規定SST・海氷境界) / ogcm_only(OGCM海洋・海氷・BGC単体: 規定大気外力OMIP型)。",
+        "en": "Ocean / coupling execution mode: 'ogcm_3d' (coupled atmosphere + 3D multi-layer SCVT OGCM), 'ekman_sw' (coupled 1.5-layer Ekman), 'prescribed_sst' (AGCM standalone with prescribed SST/SIC), or 'ogcm_only' (standalone 3D OGCM + sea-ice + marine BGC driven by atmospheric boundary forcing).",
     },
     "ocean_grid_mode": {
         "ja": "3D海洋OGCMの水平速度配置モード: 'bc' (既定: Helmholtz結合 B-C グリッド・TRiSKフリー), 'c' (標準 Voronoi C-grid TRiSK), 'b' (双対頂点3D接デカルト B-grid + Rhie-Chow)。",
@@ -269,6 +269,10 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "ocean_glevel": {
         "ja": "独立高解像度海洋グリッドの分割レベル [-]。0 で大気と同一格子、>0（例: 6〜7）で細密海洋格子を結合。",
         "en": "Independent fine ocean SCVT glevel [-] (0 = match atmosphere grid; >0 enables fine-ocean coupling).",
+    },
+    "ocean_device": {
+        "ja": "3D OGCM・EVP-ITD海氷・波浪の実行デバイス選択（'same': 大気と同一デバイス / 'auto': 2基以上のCUDA GPU検出時に自動オフロード / 'cuda:1' / 'cuda:0' / 'cpu'）。AG8+OG8/OG9 の 2GPU 並列分割に使用する。",
+        "en": "Execution device placement for the 3D OGCM, EVP-ITD sea ice, and ocean waves ('same': share atmosphere device, 'auto': offload to secondary CUDA GPU when available, 'cuda:1', 'cuda:0', or 'cpu'). Enables asynchronous 2-GPU atmosphere–ocean split.",
     },
     "ocean_nz": {
         "ja": "3D OGCM の鉛直層数 [-]（既定 64 層、表層 2 m〜深海 6000 m）。",
@@ -403,8 +407,20 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Optional custom (year, tsi_wm2, uv_scale) CSV path when solar_mode='csv'.",
     },
     "amip_sst_path": {
-        "ja": "ocean_mode='prescribed_sst'（AMIP モード）時に読み込む HadISST1 ディレクトリまたは月別 SST/海氷 NPZ パス。",
-        "en": "HadISST1 directory or monthly gridded SST/SIC NPZ path used when ocean_mode='prescribed_sst' (AMIP mode).",
+        "ja": "ocean_mode='prescribed_sst'（AGCM / AMIP モード）時に読み込む HadISST1 ディレクトリ、AOBA 結合ラン出力ディレクトリ/monthly.zarr、または月別 SST/海氷 NPZ パス。空欄時は解析的季節気候値を使用。",
+        "en": "HadISST1 directory, AOBA coupled run directory / monthly.zarr, or monthly gridded SST/SIC NPZ path used when ocean_mode='prescribed_sst' (AGCM/AMIP mode). Blank uses analytic seasonal climatology.",
+    },
+    "amip_sst_offset_k": {
+        "ja": "ocean_mode='prescribed_sst'（AGCM モード）時に外洋域の海面水温へ一律に加算する摂動量 [K]（既定 0.0 K）。例: +4.0 で CMIP AMIP+4K 温暖化実験、海氷域および融点は自動保護される。",
+        "en": "Uniform open-ocean SST perturbation [K] added in ocean_mode='prescribed_sst' (AGCM/AMIP mode; default 0.0 K). Positive values (e.g., +4.0) configure uniform-warming AMIP+4K sensitivity experiments while freezing point/sea-ice bounds remain protected.",
+    },
+    "ogcm_forcing_path": {
+        "ja": "ocean_mode='ogcm_only'（OGCM 海洋単体モード）時に海上大気境界外力（気温・比湿・10m風・下向き短波/長波放射・降水・河川流出・参照SSS）を読み込む AOBA ラン出力ディレクトリ/monthly.zarr または月別 NPZ パス。空欄時は地図不要の解析的季節大気外力を使用。",
+        "en": "Surface atmospheric boundary forcing source (AOBA run directory/monthly.zarr or gridded monthly NPZ providing air temperature, specific humidity, 10 m winds, downward SW/LW radiation, precipitation, runoff, and reference SSS) for ocean_mode='ogcm_only'. Blank uses map-free analytic seasonal forcing.",
+    },
+    "ogcm_sss_restore_days": {
+        "ja": "ocean_mode='ogcm_only'（OGCM 海洋単体モード）時の海面塩分（SSS）緩和時定数 τ [days]（既定 30.0 日）。厳密指数緩和 exp(-Δt/τ) でモデル drift を抑制し、値を大きくすると自由度が増し、0 以下で塩分緩和を無効化する。",
+        "en": "Surface salinity (SSS) restoring relaxation timescale tau [days] in ocean_mode='ogcm_only' (default 30.0 days). Applied via exact exponential integration (1 - exp(-dt/tau)); larger values weaken restoring toward reference SSS, and <= 0 disables salinity restoring.",
     },
     "enable_anthro_ndep": {
         "ja": "人為起源大気窒素沈着（NOₓ + NH₃）を陸域炭素窒素循環および海洋 BGC へ供給する。",
@@ -587,16 +603,16 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Orbital acceleration factor [-] for paleoclimate transient runs (e.g., 100 compresses 10 kyr into 100 model yr).",
     },
     "re_liq_um": {
-        "ja": "1 モーメント微物理時（またはフォールバック時）の液雲有効半径 r_e [μm]（既定 12.4 μm）。",
-        "en": "Fallback / 1-moment liquid cloud droplet effective radius r_e [μm] (default 12.4 μm).",
+        "ja": "1 モーメント微物理時（またはフォールバック時）の液雲有効半径 r_e [μm]（既定 10.0 μm）。",
+        "en": "Fallback / 1-moment liquid cloud droplet effective radius r_e [μm] (default 10.0 μm).",
     },
     "re_ice_um": {
-        "ja": "1 モーメント微物理時（またはフォールバック時）の氷雲有効半径 r_e [μm]（既定 75.0 μm）。",
-        "en": "Fallback / 1-moment ice cloud crystal effective radius r_e [μm] (default 75.0 μm).",
+        "ja": "1 モーメント微物理時（またはフォールバック時）の氷雲有効半径 r_e [μm]（既定 60.0 μm）。",
+        "en": "Fallback / 1-moment ice cloud crystal effective radius r_e [μm] (default 60.0 μm).",
     },
     "cloud_sw_inhomog": {
-        "ja": "雲内部のサブグリッド短波光学的不均一性係数 χ_SW [-]（Cahalan et al., 1994; 既定 0.62）。小さいほど雲アルベド低下。",
-        "en": "Subgrid shortwave cloud optical inhomogeneity factor χ_SW [-] (Cahalan et al., 1994; default 0.62).",
+        "ja": "雲内部のサブグリッド短波光学的不均一性係数 χ_SW [-]（Cahalan et al., 1994; 既定 0.85）。小さいほど雲アルベド低下。",
+        "en": "Subgrid shortwave cloud optical inhomogeneity factor χ_SW [-] (Cahalan et al., 1994; default 0.85).",
     },
     "microphysics_scheme": {
         "ja": "雲微物理スキーム選択: one_moment(1M SAM) / two_moment(2M KK00) / six_class_2m(既定: 6種2M Morrison雨雪霰)。",
@@ -1047,7 +1063,7 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Unit foliage carbon construction/maintenance cost z [mol C m⁻² yr⁻¹] (3.60) setting optimal LAI.",
     },
     "k_beer_lai": {"ja": "Beer–Lambert 法則の標準樹冠光消散係数 k [-]（0.50、球面葉群分布）。", "en": "Beer–Lambert canopy light extinction coefficient k [-] (0.50, spherical leaf angle)."},
-    "sigma_zhou": {"ja": "Zhou et al. 最適 LAI における水制限指数 σ [-]（0.771）。乾燥域の植生限界を決定。", "en": "Zhou et al. moisture-limitation scaling exponent σ [-] (0.771) governing arid-zone LAI."},
+    "sigma_zhou": {"ja": "Zhou et al. 最適 LAI における水制限指数 σ [-]（既定 1.0）。", "en": "Zhou et al. moisture-limitation scaling factor σ [-] (default 1.0) in optimal LAI allocation."},
     "alpha_ema_acclim": {
         "ja": "光合成順化（Vcmax25/Jmax25 最適再調整）の日次 EMA 係数 [-]（0.067 ≈ 15 日時定数）。",
         "en": "Daily EMA acclimation rate [-] for photosynthetic enzyme adjustment (0.067 ≈ 15-day memory).",
@@ -1071,7 +1087,7 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "g_prime_ocn": {"ja": "1.5層浅水海洋の還元重力 g' [m s⁻²]（0.03）。エルニーニョ型赤道波の位相速度を決定。", "en": "Reduced gravity g' [m s⁻²] (0.03) governing baroclinic Kelvin/Rossby wave speeds."},
     "tau_sw_drag_days": {"ja": "1.5層浅水海洋の地衡流運動量減衰時定数 [日]（180.0 日）。", "en": "Linear drag timescale [days] (180.0 days) damping geostrophic currents in 1.5-layer ocean."},
     "enable_shallow_water_ocn": {"ja": "1.5層エクマン海洋で浅水波動力学（傾圧ロスビー・ケルビン波）を有効化する。", "en": "Enable 1.5-layer shallow-water baroclinic wave dynamics in 'ekman_sw' ocean mode."},
-    "kappa_gm": {"ja": "3D OGCM の Gent–McWilliams (1990) 等密度面平坦化渦輸送係数 κ_GM [m² s⁻¹]（既定 800）。", "en": "Gent–McWilliams (1990) isopycnal thickness diffusivity κ_GM [m² s⁻¹] (default 800) in 3D OGCM."},
+    "kappa_gm": {"ja": "3D OGCM の Gent–McWilliams (1990) 等密度面平坦化渦輸送係数 κ_GM [m² s⁻¹]（既定 500）。", "en": "Gent–McWilliams (1990) isopycnal thickness diffusivity κ_GM [m² s⁻¹] (default 500) in 3D OGCM."},
     "kappa_redi_horiz": {"ja": "3D OGCM の Redi (1982) 等密度面トレーサ拡散係数 κ_Redi [m² s⁻¹]（既定 500）。", "en": "Redi (1982) along-isopycnal tracer diffusivity κ_Redi [m² s⁻¹] (default 500) in 3D OGCM."},
     "enable_full_redi": {"ja": "完全な等密度面回転拡散テンソル (Redi) を有効化する（false で水平拡散近似）。", "en": "Enable full rotated isopycnal Redi diffusion tensor in 3D OGCM (false = horizontal fallback)."},
     "kpp_ri_crit": {"ja": "KPP 海洋境界層深さ (MLD) を決める臨界バルクリチャードソン数 Ri_c [-]（既定 0.30）。", "en": "Critical bulk Richardson number Ri_c [-] (0.30) determining KPP ocean mixed-layer depth."},
@@ -1136,7 +1152,7 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     # =========================================================================
     "seasalt_c0": {"ja": "砕波海塩エアロゾル放出フラックス基準係数 [kg m⁻² s⁻¹ (m s⁻¹)⁻³·⁴¹]（2.5×10⁻¹³）。", "en": "Sea-spray salt mass flux prefactor [kg m⁻² s⁻¹ (m s⁻¹)^-3.41] (2.5e-13)."},
     "dms_to_so4_yield": {"ja": "海洋 DMS 酸化から非海塩硫酸塩 (nss-SO₄) へのモル変換収率 [-]（0.45）。", "en": "Molar conversion yield [-] (0.45) from marine DMS oxidation to nss-sulfate aerosol."},
-    "mee_ss_550": {"ja": "乾燥海塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（1500.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (1500.0) for sea-salt aerosol."},
+    "mee_ss_550": {"ja": "乾燥海塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（325.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (325.0) for sea-salt aerosol."},
     "mee_so4_550": {"ja": "乾燥硫酸塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（3800.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (3800.0) for sulfate aerosol."},
     "mee_bc_550": {"ja": "黒色炭素 (BC) エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（10000.0）。", "en": "550 nm mass extinction efficiency [m² kg⁻¹] (10000.0) for black carbon aerosol."},
     "mee_oc_550": {"ja": "乾燥有機炭素 (OC / SOA) の 550 nm 質量消散効率 [m² kg⁻¹]（3200.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (3200.0) for organic carbon and SOA."},
@@ -1167,15 +1183,15 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "o2_suboxic_mmol": {"ja": "酸素極小層 (OMZ) 脱窒が立ち上がる貧酸素閾値 [mmol O₂ m⁻³]（20.0）。", "en": "Hypoxic oxygen threshold [mmol O₂ m⁻³] (20.0) initiating water-column denitrification."},
     "n2fix_max_mmol_m3_d": {"ja": "高温・低硝酸域における表層海洋窒素固定菌の最大固定速度 [mmol N m⁻³ d⁻¹]（0.012）。", "en": "Maximum warm-oligotrophic marine diazotroph N₂ fixation rate [mmol N m⁻³ d⁻¹] (0.012)."},
     "no3_global_mean": {"ja": "海洋 BGC 初期場における全球平均溶存硝酸塩濃度 [mmol N m⁻³]（30.5）。", "en": "Initial global mean oceanic dissolved nitrate concentration [mmol N m⁻³] (30.5)."},
-    "dic_global_mean": {"ja": "海洋 BGC 初期場における全球平均溶存無機炭素 (DIC) 濃度 [mmol C m⁻³]（2255.0）。", "en": "Initial global mean oceanic dissolved inorganic carbon (DIC) [mmol C m⁻³] (2255.0)."},
-    "alk_global_mean": {"ja": "海洋 BGC 初期場における全球平均全アルカリ度 (Alk) 濃度 [mmol eq m⁻³]（2365.0）。", "en": "Initial global mean oceanic total alkalinity (Alk) [mmol eq m⁻³] (2365.0)."},
+    "dic_global_mean": {"ja": "海洋 BGC 初期場における体積濃度基準の全球平均溶存無機炭素 (DIC) 濃度 [mmol C m⁻³]（2311.0）。", "en": "Initial global mean oceanic volumetric dissolved inorganic carbon (DIC) [mmol C m⁻³] (2311.0)."},
+    "alk_global_mean": {"ja": "海洋 BGC 初期場における体積濃度基準の全球平均全アルカリ度 (Alk) 濃度 [mmol eq m⁻³]（2424.0）。", "en": "Initial global mean oceanic volumetric total alkalinity (Alk) [mmol eq m⁻³] (2424.0)."},
 
     # =========================================================================
     # [ozone_chemistry] (7)
     # =========================================================================
     "psc_temp_k": {"ja": "極成層圏雲 (PSC) による不均一塩素活性化・オゾンホール破壊の臨界気温 [K]（195.0 K）。", "en": "Critical polar stratospheric cloud (PSC) threshold temperature [K] (195.0 K) for ozone destruction."},
     "trop_bg_prod_s": {"ja": "清浄対流圏における光化学オゾン背景生成率 [VMR s⁻¹]（1.8×10⁻¹⁴）。", "en": "Background clean tropospheric photochemical ozone production scale [VMR s⁻¹] (1.8e-14)."},
-    "trop_ho2_sink_s": {"ja": "対流圏における HO₂/HOₓ 系オゾン光化学消失率 [s⁻¹]（3.5×10⁻⁷）。", "en": "Background tropospheric HO₂ photochemical ozone sink rate [s⁻¹] (3.5e-7)."},
+    "trop_ho2_sink_s": {"ja": "対流圏における HO₂/HOₓ 系オゾン光化学消失率 [s⁻¹]（1.9×10⁻⁷）。", "en": "Background tropospheric HO₂ photochemical ozone sink rate [s⁻¹] (1.9e-7)."},
     "lnox_o3_prod_eff": {"ja": "自由対流圏における雷起源 LNOₓ 窒素 1 分子あたりの正味オゾン生成効率 [-]（10.0）。", "en": "Net tropospheric ozone production efficiency [-] (10.0 mol O₃ / mol N) per LNOₓ molecule."},
     "fire_o3_prod_eff": {"ja": "森林火災起源 CO/NOₓ/VOC からの炭素 1 モルあたりオゾン生成効率 [-]（0.04）。", "en": "Net tropospheric ozone yield [-] (0.04 mol O₃ / mol C) from wildfire precursor emissions."},
     "vd_o3_ocean": {"ja": "外洋および海氷面における地表面オゾン乾性沈着速度 [m s⁻¹]（0.0005）。", "en": "Surface ozone dry deposition velocity [m s⁻¹] (0.0005) over open ocean and sea ice."},

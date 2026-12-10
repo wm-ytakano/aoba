@@ -408,7 +408,7 @@ def sample_cmip7_fields(
     hfss = rc.get("shf", torch.zeros_like(tas))
     olr = rc.get("olr", torch.zeros_like(tas))
     asr = rc.get("asr", torch.zeros_like(tas))
-    rsdt = model.last_s_toa if model.last_s_toa is not None else torch.zeros_like(tas)
+    rsdt = rc["sw_toa"] if "sw_toa" in rc else (model.last_s_toa if model.last_s_toa is not None else torch.zeros_like(tas))
     rsut = torch.clamp(rsdt - asr, min=0.0)
 
     sw1_dir = rc.get("sw1_dir", torch.zeros_like(tas))
@@ -522,11 +522,12 @@ def sample_cmip7_fields(
     if model.ogcm is not None:
         og = model.ogcm
         wet0_f = og.wet_c[0].to(tas.dtype)
+        from aoba.ocean_ogcm import S_REF_PSU, compute_seawater_density_anomaly, diagnose_ocean_mld_003
+
         fields["tos"] = (og.temp[0] - C.T_FREEZE) * wet0_f
         fields["sos"] = og.sal[0] * wet0_f
         fields["zos"] = og.eta * wet0_f
-        fields["mlotst"] = (og.h_bl if og.h_bl is not None else og.h_c[0]) * wet0_f
-        from aoba.ocean_ogcm import S_REF_PSU, compute_seawater_density_anomaly
+        fields["mlotst"] = diagnose_ocean_mld_003(og) * wet0_f
 
         # Anomaly-form pure thermosteric sea level (held at initial salinity to exclude halosteric signal
         # and avoid float32 1025 kg/m^3 cancellation). Compute in float64 on CPU/CUDA or normalized float32 on MPS.
@@ -552,22 +553,22 @@ def sample_cmip7_fields(
         rho_ref_denom = float(C.RHO_SEAWATER) + rho_anom_init_val
         if tas.device.type == "mps":
             rho_thermo_anom = compute_seawater_density_anomaly(og.temp, sal_ref, og.z_c.unsqueeze(1))
-            area_raw = ocn_mesh.area_cell.to(device=tas.device, dtype=torch.float32)
+            area_raw = ocn_mesh.area_cell.to(device=og.temp.device, dtype=torch.float32)
             area_mean = torch.clamp(area_raw.mean(), min=1.0)
             ocn_area_norm = (area_raw / area_mean).unsqueeze(0)
-            wet_area_norm = torch.clamp((wet0_f.to(torch.float32) * ocn_area_norm[0]).sum(), min=1.0e-12)
+            wet_area_norm = torch.clamp((wet0_f.to(device=og.temp.device, dtype=torch.float32) * ocn_area_norm[0]).sum(), min=1.0e-12)
             steric_vol_norm = (
                 og.h_c.to(torch.float32)
                 * (rho_anom_init_val - rho_thermo_anom.to(torch.float32))
                 * og.wet_c.to(torch.float32)
                 * ocn_area_norm
             ).sum()
-            fields["zostoga"] = (steric_vol_norm / (rho_ref_denom * wet_area_norm)).to(tas.dtype)
+            fields["zostoga"] = (steric_vol_norm / (rho_ref_denom * wet_area_norm)).to(device=tas.device, dtype=tas.dtype)
         else:
             rho_thermo_anom64 = compute_seawater_density_anomaly(
                 og.temp.to(torch.float64), sal_ref.to(torch.float64), og.z_c.to(torch.float64).unsqueeze(1),
             )
-            ocn_area_2d64 = ocn_mesh.area_cell.to(device=tas.device, dtype=torch.float64).unsqueeze(0)
+            ocn_area_2d64 = ocn_mesh.area_cell.to(device=og.temp.device, dtype=torch.float64).unsqueeze(0)
             wet0_64 = og.wet_c[0].to(torch.float64)
             wet_area_64 = torch.clamp((wet0_64 * ocn_area_2d64[0]).sum(), min=1.0)
             steric_vol64 = (
@@ -576,7 +577,7 @@ def sample_cmip7_fields(
                 * og.wet_c.to(torch.float64)
                 * ocn_area_2d64
             ).sum()
-            fields["zostoga"] = (steric_vol64 / (rho_ref_denom * wet_area_64)).to(tas.dtype)
+            fields["zostoga"] = (steric_vol64 / (rho_ref_denom * wet_area_64)).to(device=tas.device, dtype=tas.dtype)
         del S_REF_PSU
         hfds_raw = (rsds - rsus) + (rlds - rlus) - hfss - hfls
         q_calve_c = C.L_F0 * (_s2c(sd.runoff_ice) if sd is not None else torch.zeros_like(tas))
@@ -657,7 +658,7 @@ def sample_cmip7_fields(
     if model.ogcm is not None and getattr(model.ogcm, "seaice_evp", None) is not None:
         f_ice_o = torch.clamp(model.ogcm.seaice_evp.a_cat.sum(dim=0), 0.0, 1.0)
     else:
-        f_ice_o = torch.clamp(torch.clamp(ocn_sfc.m_seaice, min=0.0) / MC_SEAICE_CRIT, 0.0, 1.0)
+        f_ice_o = torch.sqrt(torch.clamp(torch.clamp(ocn_sfc.m_seaice, min=0.0) / MC_SEAICE_CRIT, 0.0, 1.0))
     sivol = (torch.clamp(ocn_sfc.m_seaice, min=0.0) / C.RHO_SEAICE) * is_ocn_of
     siconc = f_ice_o * 100.0 * is_ocn_of
     has_ice = is_ocn_o & (f_ice_o > 1.0e-3)
@@ -810,6 +811,10 @@ class CMIP7MonthlyAccumulator:
     tasmax_sum: torch.Tensor | None = None
     tasmin_sum: torch.Tensor | None = None
     day_extrema_count: int = 0
+    moc_sums: dict[str, np.ndarray] = field(default_factory=dict)
+    moc_counts: dict[str, np.ndarray] = field(default_factory=dict)
+    moc_lat_bins: np.ndarray | None = None
+    moc_sample_count: int = 0
 
     def update_step_extrema(self, model: "AOBAState", *, end_of_day: bool) -> None:
         """Track daily max/min of 2-m air temperature for CMIP7 `tasmax` and `tasmin`."""
@@ -868,6 +873,24 @@ class CMIP7MonthlyAccumulator:
                 else:
                     self.counts[k] = m_acc.clone() if acc_dev == m.device else m_acc
         self.sample_count += 1
+        if model.ogcm is not None:
+            from aoba.ocean_ogcm import compute_moc_and_oht_profiles
+
+            ocn_mesh_m = model.ocn_mesh if model.ocn_mesh is not None else model.mesh
+            moc_d = compute_moc_and_oht_profiles(model.ogcm, ocn_mesh_m)
+            self.moc_lat_bins = moc_d["lat_moc"]
+            for mk in ("msftmz_atl", "msftmz_glob", "oht_atl", "oht_glob"):
+                arr = moc_d[mk].astype(np.float64, copy=False)
+                valid = np.isfinite(arr)
+                arr_c = np.where(valid, arr, 0.0)
+                cnt_c = valid.astype(np.int32)
+                if mk not in self.moc_sums or self.moc_sample_count == 0:
+                    self.moc_sums[mk] = arr_c.copy()
+                    self.moc_counts[mk] = cnt_c.copy()
+                else:
+                    self.moc_sums[mk] += arr_c
+                    self.moc_counts[mk] += cnt_c
+            self.moc_sample_count += 1
 
     def to_xarray(self, model: "AOBAState", *, reset_shadow_maps: bool = False) -> xr.Dataset:
         """Finalize the current monthly window into a CF-1.11 / UGRID-1.0 / CMIP7 `xarray.Dataset`."""
@@ -959,10 +982,16 @@ class CMIP7MonthlyAccumulator:
         if model.ogcm is not None:
             coords["lev"] = ("lev", model.ogcm.z_c.detach().cpu().numpy().astype(np.float32), {"units": "m", "positive": "down", "axis": "Z"})
             # Atlantic & Global Meridional Overturning Streamfunction & Poleward Ocean Heat Transport
-            from aoba.ocean_ogcm import compute_moc_and_oht_profiles
+            if self.moc_sample_count > 0 and self.moc_lat_bins is not None and len(self.moc_sums) == 4:
+                moc_d: dict[str, np.ndarray] = {"lat_moc": self.moc_lat_bins}
+                for mk in ("msftmz_atl", "msftmz_glob", "oht_atl", "oht_glob"):
+                    cnt = self.moc_counts[mk]
+                    moc_d[mk] = np.where(cnt > 0, self.moc_sums[mk] / np.maximum(cnt, 1), np.nan).astype(np.float32)
+            else:
+                from aoba.ocean_ogcm import compute_moc_and_oht_profiles
 
-            ocn_mesh_m = model.ocn_mesh if model.ocn_mesh is not None else mesh
-            moc_d = compute_moc_and_oht_profiles(model.ogcm, ocn_mesh_m)
+                ocn_mesh_m = model.ocn_mesh if model.ocn_mesh is not None else mesh
+                moc_d = compute_moc_and_oht_profiles(model.ogcm, ocn_mesh_m)
             coords["lat_moc"] = ("lat_moc", moc_d["lat_moc"], {"units": "degrees_north"})
             data_vars["msftmz_atl"] = (("time", "lat_moc", "lev"), moc_d["msftmz_atl"][None, :, :], _var_attrs("msftmz_atl"))
             data_vars["msftmz_glob"] = (("time", "lat_moc", "lev"), moc_d["msftmz_glob"][None, :, :], _var_attrs("msftmz_glob"))
@@ -1004,6 +1033,10 @@ class CMIP7MonthlyAccumulator:
         self.tasmax_sum = None
         self.tasmin_sum = None
         self.day_extrema_count = 0
+        self.moc_sums.clear()
+        self.moc_counts.clear()
+        self.moc_lat_bins = None
+        self.moc_sample_count = 0
 
     def state_dict_cpu(self) -> dict[str, Any]:
         return {
@@ -1015,6 +1048,10 @@ class CMIP7MonthlyAccumulator:
             "tasmax_sum": self.tasmax_sum.detach().cpu() if self.tasmax_sum is not None else None,
             "tasmin_sum": self.tasmin_sum.detach().cpu() if self.tasmin_sum is not None else None,
             "day_extrema_count": self.day_extrema_count,
+            "moc_sums": {k: v.copy() for k, v in self.moc_sums.items()},
+            "moc_counts": {k: v.copy() for k, v in self.moc_counts.items()},
+            "moc_lat_bins": self.moc_lat_bins.copy() if self.moc_lat_bins is not None else None,
+            "moc_sample_count": self.moc_sample_count,
         }
 
     def load_state_dict(self, state: dict[str, Any], device: torch.device) -> None:
@@ -1027,3 +1064,8 @@ class CMIP7MonthlyAccumulator:
         self.tasmax_sum = state["tasmax_sum"].to(device=device) if state.get("tasmax_sum") is not None else None
         self.tasmin_sum = state["tasmin_sum"].to(device=device) if state.get("tasmin_sum") is not None else None
         self.day_extrema_count = int(state.get("day_extrema_count", 0))
+        self.moc_sums = {k: np.asarray(v, dtype=np.float64).copy() for k, v in (state.get("moc_sums") or {}).items()}
+        self.moc_counts = {k: np.asarray(v, dtype=np.int32).copy() for k, v in (state.get("moc_counts") or {}).items()}
+        lb = state.get("moc_lat_bins")
+        self.moc_lat_bins = np.asarray(lb, dtype=np.float32).copy() if lb is not None else None
+        self.moc_sample_count = int(state.get("moc_sample_count", 0))

@@ -33,6 +33,7 @@ AOBA Formulation Reference: Sec. 9.5, Eq. (9.8) (Independent Fine Ocean Grid Vor
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 import torch
 
 from aoba import constants as C
@@ -80,6 +81,8 @@ class OceanAtmosCoupler:
     valid_child_all: torch.Tensor | None = None       # [N_ocn] bool valid child mask (all parents)
     valid_child_ocn: torch.Tensor | None = None       # [N_ocn] bool valid child mask (ocean parents)
     parent_ocn_and_wet: torch.Tensor | None = None    # [N_ocn] bool (atm_ocn[parent] & ocn_wet)
+    atm_device: torch.device | None = None            # Atmosphere host mesh device (may differ from coupler device)
+    _atm_ocn_mask_on_atm: torch.Tensor | None = None  # Cached copy of atm_ocn_mask on atm_device for cross-GPU reads
 
 
 def _nearest_spherical_indices(
@@ -253,6 +256,8 @@ def build_ocean_atmos_coupler(
         valid_child_all=valid_child_all,
         valid_child_ocn=valid_child_ocn,
         parent_ocn_and_wet=parent_ocn_and_wet,
+        atm_device=atm_mesh.area_cell.device,
+        _atm_ocn_mask_on_atm=atm_mesh.surf_type == SURF_OCEAN,
     )
 
 
@@ -339,8 +344,10 @@ def atm_to_ocn_intensive(
     coarse cell is land sample the nearest coarse ocean cell instead, preventing high-roughness
     land wind stress or dry-soil increments from contaminating coastal marine cells.
     """
+    c_dev = coupler.ocn_to_atm_idx.device
+    src = field_atm.to(device=c_dev, non_blocking=True) if field_atm.device != c_dev else field_atm
     idx = coupler.ocn_to_atm_ocn_idx if ocean_only_source else coupler.ocn_to_atm_idx
-    return field_atm.index_select(0, idx)
+    return src.index_select(0, idx)
 
 
 def atm_to_ocn_intensive_batch(
@@ -348,10 +355,18 @@ def atm_to_ocn_intensive_batch(
     fields_atm: torch.Tensor,
     *,
     ocean_only_source: bool = True,
+    linear_recon: bool = False,
 ) -> torch.Tensor:
     """Batched gather of `[K, N_atm]` intensive atmospheric surface fields onto `[K, N_ocn]` in 1 launch."""
+    c_dev = coupler.ocn_to_atm_idx.device
+    src = fields_atm.to(device=c_dev, non_blocking=True) if fields_atm.device != c_dev else fields_atm
     idx = coupler.ocn_to_atm_ocn_idx if ocean_only_source else coupler.ocn_to_atm_idx
-    return fields_atm.index_select(1, idx)
+    out = src.index_select(1, idx)
+    if linear_recon:
+        out = out + _limited_linear_child_delta_batch(
+            coupler, src, ocean_only_source=ocean_only_source, non_negative=False
+        )
+    return out
 
 
 def atm_to_ocn_conservative_flux_batch(
@@ -363,7 +378,9 @@ def atm_to_ocn_conservative_flux_batch(
 ) -> torch.Tensor:
     """Batched conservative flux transfer `[K, N_atm] -> [K, N_ocn]` using cached coupler weights."""
     dtype = fluxes_atm.dtype
-    dev = fluxes_atm.device
+    dev = coupler.ocn_to_atm_idx.device
+    if fluxes_atm.device != dev:
+        fluxes_atm = fluxes_atm.to(device=dev, non_blocking=True)
     k_dim = int(fluxes_atm.shape[0])
     p_idx = coupler.ocn_to_atm_idx
 
@@ -449,43 +466,80 @@ def atm_to_ocn_conservative_flux(
     ).squeeze(0)
 
 
+def _atm_ocn_mask_for_device(coupler: OceanAtmosCoupler, dst_dev: torch.device) -> torch.Tensor:
+    """Return `coupler.atm_ocn_mask` resident on `dst_dev` without repeated cross-device copies."""
+    if dst_dev == coupler.atm_ocn_mask.device:
+        return coupler.atm_ocn_mask
+    cached = getattr(coupler, "_atm_ocn_mask_on_atm", None)
+    if cached is not None and cached.device == dst_dev:
+        return cached
+    moved = coupler.atm_ocn_mask.to(device=dst_dev, non_blocking=True)
+    if coupler.atm_device == dst_dev:
+        coupler._atm_ocn_mask_on_atm = moved
+    return moved
+
+
 # AOBA Formulation Eq. (9.8)
 def ocn_to_atm_mean(
     coupler: OceanAtmosCoupler,
     field_ocn: torch.Tensor,
     fallback_atm: torch.Tensor | None = None,
+    *,
+    out_device: torch.device | None = None,
 ) -> torch.Tensor:
     """Area-weighted conservative mean of fine wet ocean field `[N_ocn]` onto coarse host cells `[N_atm]`."""
-    num = torch.zeros(coupler.n_atm, device=field_ocn.device, dtype=field_ocn.dtype)
-    num.scatter_add_(0, coupler.ocn_to_atm_idx, field_ocn * coupler.ocn_wet_area.to(field_ocn.dtype))
-    den = torch.clamp(coupler.atm_wet_area_sum.to(field_ocn.dtype), min=1.0)
+    c_dev = coupler.ocn_to_atm_idx.device
+    f_ocn = field_ocn.to(device=c_dev, non_blocking=True) if field_ocn.device != c_dev else field_ocn
+    num = torch.zeros(coupler.n_atm, device=c_dev, dtype=f_ocn.dtype)
+    num.scatter_add_(0, coupler.ocn_to_atm_idx, f_ocn * coupler.ocn_wet_area.to(f_ocn.dtype))
+    den = torch.clamp(coupler.atm_wet_area_sum.to(f_ocn.dtype), min=1.0)
     mean_atm = num / den
     # Coastal coarse ocean cells without wet children fall back to nearest wet fine ocean cell
-    nearest_val = field_ocn.index_select(0, coupler.atm_to_ocn_nearest_wet)
+    nearest_val = f_ocn.index_select(0, coupler.atm_to_ocn_nearest_wet)
     ocn_agg = torch.where(coupler.has_wet_children, mean_atm, nearest_val)
+    dst_dev = (
+        out_device
+        if out_device is not None
+        else (fallback_atm.device if fallback_atm is not None else (coupler.atm_device if coupler.atm_device is not None else c_dev))
+    )
+    if ocn_agg.device != dst_dev:
+        ocn_agg = ocn_agg.to(device=dst_dev, non_blocking=True)
     if fallback_atm is None:
         return ocn_agg
-    return torch.where(coupler.atm_ocn_mask, ocn_agg, fallback_atm)
+    fb = fallback_atm.to(device=dst_dev, non_blocking=True) if fallback_atm.device != dst_dev else fallback_atm
+    return torch.where(_atm_ocn_mask_for_device(coupler, dst_dev), ocn_agg, fb)
 
 
 def ocn_to_atm_mean_batch(
     coupler: OceanAtmosCoupler,
     fields_ocn: torch.Tensor,
     fallback_atm: torch.Tensor | None = None,
+    *,
+    out_device: torch.device | None = None,
 ) -> torch.Tensor:
     """Batched area-weighted conservative mean of `[K, N_ocn]` fine ocean fields onto `[K, N_atm]` in 1 launch."""
-    k_dim = int(fields_ocn.shape[0])
-    dtype = fields_ocn.dtype
-    num = torch.zeros((k_dim, coupler.n_atm), device=fields_ocn.device, dtype=dtype)
+    c_dev = coupler.ocn_to_atm_idx.device
+    f_ocn = fields_ocn.to(device=c_dev, non_blocking=True) if fields_ocn.device != c_dev else fields_ocn
+    k_dim = int(f_ocn.shape[0])
+    dtype = f_ocn.dtype
+    num = torch.zeros((k_dim, coupler.n_atm), device=c_dev, dtype=dtype)
     idx_2d = coupler.ocn_to_atm_idx.unsqueeze(0).expand(k_dim, -1)
-    num.scatter_add_(1, idx_2d, fields_ocn * coupler.ocn_wet_area.to(dtype).unsqueeze(0))
+    num.scatter_add_(1, idx_2d, f_ocn * coupler.ocn_wet_area.to(dtype).unsqueeze(0))
     den = torch.clamp(coupler.atm_wet_area_sum.to(dtype), min=1.0).unsqueeze(0)
     mean_atm = num / den
-    nearest_val = fields_ocn.index_select(1, coupler.atm_to_ocn_nearest_wet)
+    nearest_val = f_ocn.index_select(1, coupler.atm_to_ocn_nearest_wet)
     ocn_agg = torch.where(coupler.has_wet_children.unsqueeze(0), mean_atm, nearest_val)
+    dst_dev = (
+        out_device
+        if out_device is not None
+        else (fallback_atm.device if fallback_atm is not None else (coupler.atm_device if coupler.atm_device is not None else c_dev))
+    )
+    if ocn_agg.device != dst_dev:
+        ocn_agg = ocn_agg.to(device=dst_dev, non_blocking=True)
     if fallback_atm is None:
         return ocn_agg
-    return torch.where(coupler.atm_ocn_mask.unsqueeze(0), ocn_agg, fallback_atm)
+    fb = fallback_atm.to(device=dst_dev, non_blocking=True) if fallback_atm.device != dst_dev else fallback_atm
+    return torch.where(_atm_ocn_mask_for_device(coupler, dst_dev).unsqueeze(0), ocn_agg, fb)
 
 
 def apply_atm_surface_increments_to_ocn_sfc(
@@ -510,34 +564,54 @@ def apply_atm_surface_increments_to_ocn_sfc(
     ratcheting across mismatched grid resolutions while preserving fine-scale SST fronts
     and exact local enthalpy conservation `c_ml * dT - L_f0 * dm_ice == dE_tot`.
     """
+    c_dev = coupler.ocn_to_atm_idx.device
+    if dt_ml_atm.device != c_dev:
+        dt_ml_atm = dt_ml_atm.to(device=c_dev, non_blocking=True)
+    if dm_ice_atm.device != c_dev:
+        dm_ice_atm = dm_ice_atm.to(device=c_dev, non_blocking=True)
+    if dswe_ice_atm.device != c_dev:
+        dswe_ice_atm = dswe_ice_atm.to(device=c_dev, non_blocking=True)
+    if t_ml_atm_ref is not None and t_ml_atm_ref.device != c_dev:
+        t_ml_atm_ref = t_ml_atm_ref.to(device=c_dev, non_blocking=True)
+    if h_ml_atm is not None and h_ml_atm.device != c_dev:
+        h_ml_atm = h_ml_atm.to(device=c_dev, non_blocking=True)
+
     is_wet = coupler.ocn_wet_mask
     h_ocn_safe = torch.clamp(ocn_sfc.h_ocean_ml, min=1.0)
     c_ml_ocn = C.CP_SEAWATER * C.RHO_SEAWATER * h_ocn_safe
+    m_ice_old = torch.clamp(ocn_sfc.m_seaice, min=0.0)
     if h_ml_atm is not None:
         c_ml_atm = C.CP_SEAWATER * C.RHO_SEAWATER * torch.clamp(h_ml_atm, min=1.0)
-        de_atm = c_ml_atm * dt_ml_atm - C.L_F0 * dm_ice_atm
-        # Local coastal-preserving enthalpy transfer via limited linear gradient + local orphan routing
-        de_ocn = atm_to_ocn_conservative_flux(coupler, de_atm, ocean_only_source=True)
+        de_ml_atm = c_ml_atm * dt_ml_atm
+        # Map sensible ocean heating and atmospheric top-surface ice mass change separately
+        # so top-ice melt updates fine sea-ice mass directly without passing through basal melt throttling.
+        mapped = atm_to_ocn_conservative_flux_batch(
+            coupler, torch.stack([de_ml_atm, dm_ice_atm], dim=0), ocean_only_source=True
+        )
+        de_ml_mapped = mapped[0]
+        dm_ice_mapped = mapped[1]
     else:
-        dt_ocn = atm_to_ocn_intensive(coupler, dt_ml_atm)
-        dm_ocn = atm_to_ocn_intensive(coupler, dm_ice_atm)
-        de_ocn = c_ml_ocn * dt_ocn - C.L_F0 * dm_ocn
+        de_ml_mapped = c_ml_ocn * atm_to_ocn_intensive(coupler, dt_ml_atm)
+        dm_ice_mapped = atm_to_ocn_intensive(coupler, dm_ice_atm)
 
-    de_tot = de_ocn
+    m_raw_atm = m_ice_old + dm_ice_mapped
+    m_after_atm = torch.where(is_wet, torch.clamp(m_raw_atm, min=0.0), m_ice_old)
+    dm_rem_neg = torch.where(is_wet, torch.clamp(-m_raw_atm, min=0.0), torch.zeros_like(m_raw_atm))
+    de_tot = de_ml_mapped + C.L_F0 * dm_rem_neg
     if t_ml_atm_ref is not None and dt > 0.0 and lambda_airsea_wm2k > 0.0:
         # Strictly zero-sum per-coarse-cell subgrid SST relaxation: only damp fine wet cells
         # sharing an ocean parent cell toward that parent cell's own area-weighted mean,
         # subtracting any residual parent mean so net enthalpy creation is identically zero.
         parent_is_ocn = coupler.atm_ocn_mask.index_select(0, coupler.ocn_to_atm_idx) & is_wet
-        t_parent_mean = ocn_to_atm_mean(coupler, ocn_sfc.t_ocean_ml).index_select(0, coupler.ocn_to_atm_idx)
+        t_parent_mean = ocn_to_atm_mean(coupler, ocn_sfc.t_ocean_ml, out_device=c_dev).index_select(0, coupler.ocn_to_atm_idx)
         r_fb = -torch.expm1(-(float(lambda_airsea_wm2k) * float(dt)) / c_ml_ocn)
         de_fb_raw = torch.where(
             parent_is_ocn,
             -c_ml_ocn * r_fb * (ocn_sfc.t_ocean_ml - t_parent_mean),
-            torch.zeros_like(de_ocn),
+            torch.zeros_like(de_tot),
         )
-        de_fb_mean = ocn_to_atm_mean(coupler, de_fb_raw).index_select(0, coupler.ocn_to_atm_idx)
-        de_tot = de_tot + torch.where(parent_is_ocn, de_fb_raw - de_fb_mean, torch.zeros_like(de_ocn))
+        de_fb_mean = ocn_to_atm_mean(coupler, de_fb_raw, out_device=c_dev).index_select(0, coupler.ocn_to_atm_idx)
+        de_tot = de_tot + torch.where(parent_is_ocn, de_fb_raw - de_fb_mean, torch.zeros_like(de_tot))
 
     # Partition total enthalpy increment conservatively between fine-grid SST and sea ice with Kahan summation
     comp0 = (
@@ -556,18 +630,28 @@ def apply_atm_surface_increments_to_ocn_sfc(
     )
     t_eff = (t_prov - t_freeze_loc) + comp_k
     e_freeze = torch.where(is_wet, c_ml_ocn * torch.clamp(-t_eff, min=0.0), torch.zeros_like(t_prov))
-    e_excess = torch.where(is_wet, c_ml_ocn * torch.clamp(t_eff, min=0.0), torch.zeros_like(t_prov))
+    # Rate-limit ocean-to-ice basal melt via concentration-scaled McPhee (1992) turbulent exchange
+    # consistent with surface.py (C_H = 0.0012, u_star_min = 0.004 m/s -> tau ~ h_ml / 4.8e-6 s)
+    f_prog = getattr(ocn_sfc, "f_ice_prog", None)
+    f_ice_fine = (
+        torch.clamp(f_prog.to(device=c_dev, dtype=t_prov.dtype), 0.0, 1.0)
+        if f_prog is not None
+        else torch.clamp(torch.sqrt(torch.clamp(m_after_atm, min=0.0) / 460.0), 0.0, 1.0)
+    )
+    if float(dt) > 0.0:
+        tau_basal_s = torch.clamp(h_ocn_safe, min=5.0) / (0.0012 * 0.004)
+        f_basal = f_ice_fine * (-torch.expm1(-float(dt) / tau_basal_s))
+    else:
+        f_basal = f_ice_fine
+    e_excess = torch.where(is_wet, c_ml_ocn * torch.clamp(t_eff, min=0.0) * f_basal, torch.zeros_like(t_prov))
     m_freeze = e_freeze / C.L_F0
-    m_ice_old = torch.clamp(ocn_sfc.m_seaice, min=0.0)
-    m_melt = torch.minimum(e_excess / C.L_F0, m_ice_old)
-    m_next = torch.clamp(m_ice_old + m_freeze - m_melt, min=0.0)
+    m_melt = torch.minimum(e_excess / C.L_F0, m_after_atm)
+    m_next = torch.clamp(m_after_atm + m_freeze - m_melt, min=0.0)
 
-    # Apply melt latent cooling with Kahan summation; only zero comp_k when pinning at freezing (freeze
-    # or incomplete basal melt with remaining ice) or upper SST cap 313.15 K.
+    # Apply melt latent cooling with Kahan summation without discarding surviving open-lead mixed-layer heat
     melt_only = is_wet & (m_melt > 0.0) & (m_freeze == 0.0)
-    partial_melt = melt_only & (m_next > 1.0e-12)
     t_melt, comp_melt = _kahan_add(t_prov, -(C.L_F0 * m_melt) / c_ml_ocn, comp_k)
-    pin_freeze = (m_freeze > 0.0) | partial_melt
+    pin_freeze = is_wet & (m_freeze > 0.0)
     t_frz_tensor = (
         t_freeze_loc
         if isinstance(t_freeze_loc, torch.Tensor)

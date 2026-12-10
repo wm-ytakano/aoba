@@ -309,8 +309,9 @@ def compute_surface_transfer(
     z0h_s = torch.minimum(torch.clamp(z0h, min=1.0e-7), 0.45 * z_safe)
     z0q_s = torch.minimum(torch.clamp(z0q, min=1.0e-7), 0.45 * z_safe)
 
-    # Include minimum subgrid convective gustiness velocity 0.5 m s^-1 (Miller et al., 1992)
-    wind = torch.sqrt(u_1 * u_1 + v_1 * v_1 + 0.25)
+    # Include convective boundary-layer gustiness (Beljaars, 1995; Miller et al., 1992)
+    wind_gust2 = 0.25 + torch.clamp(2.2 * (theta_vsfc - theta_v1), min=0.0, max=16.0)
+    wind = torch.sqrt(u_1 * u_1 + v_1 * v_1 + wind_gust2)
     theta_bar = 0.5 * (theta_v1 + theta_vsfc)
     ri_b = torch.clamp(
         C.GRAVITY * z_safe * (theta_v1 - theta_vsfc) / (torch.clamp(theta_bar, min=200.0) * wind * wind),
@@ -453,8 +454,8 @@ def step_mynn_level25(
 
     pres, exner, temp = diagnose_pressure_temperature(rho_d, theta_m_c, q_v)
     theta = theta_m_c / (1.0 + C.RV_OVER_RD * torch.clamp(q_v, min=0.0))
-    # Liquid-ice water potential temperature theta_l (SCALE-RM Eq. 8.98); dry buoyancy when clouds are subgrid
-    theta_l = theta - (C.L_V0 * q_c + C.L_S0 * q_i) / (C.CP_D * exner) if do_sat_adj else theta
+    # Liquid-ice water potential temperature theta_l (SCALE-RM Eq. 8.98) for moist N^2 buoyancy diagnosis
+    theta_l = theta - (C.L_V0 * q_c + C.L_S0 * q_i) / (C.CP_D * exner)
 
     # Interior half-level interfaces k + 1/2 for k = 0 .. nz - 2 (shape [nz - 1, ...])
     dz_int = torch.clamp(z_c[1:] - z_c[:-1], min=1.0)
@@ -482,20 +483,26 @@ def step_mynn_level25(
         theta_int * C.L_V0 / (temp_int * C.CP_D)
     ) - (1.0 + C.ZVIR) * theta_int
 
-    # First estimate of N^2 using grid-scale cloud fraction to evaluate master length scale L
-    r_grid = (qc_int > 1.0e-6).to(rho_d.dtype) if do_sat_adj else torch.zeros_like(qc_int)
+    # Continuous Sommeria-Deardorff / Smith (1990) partial-condensation moist buoyancy fraction R
+    r_sub = torch.clamp((qn_int - 0.865 * qsl) / torch.clamp(0.270 * qsl, min=1.0e-7), min=0.0, max=1.0)
+    r_grid = torch.maximum((qc_int > 1.0e-6).to(rho_d.dtype), r_sub)
     beta_th0 = 1.0 + C.ZVIR * qn_int - (1.0 + C.ZVIR) * qc_int - 0.5 * r_grid * a_cond * b_cond * c_cond
     beta_q0 = C.ZVIR * theta_int + 0.5 * r_grid * a_cond * c_cond
     n2_init = (C.GRAVITY / theta_int) * (beta_th0 * dthl_dz + beta_q0 * dqn_dz)
 
     # Master turbulent length scale 1/L = 1/L_S + 1/L_T + 1/L_B (SCALE-RM Eqs. 8.143-8.149)
+    # Include cloud-top LW radiative cooling buoyancy `b_rad` from PBL liquid water path so
+    # subtropical stratocumulus and marine stratus decks sustain top-down mixing even when b_sfc >= 0.
+    z_rel_c = z_c - z_w[0:1]
+    lwp_pbl = (rho_d * torch.clamp(q_c, min=0.0) * dz_c * (z_rel_c <= 2500.0).to(rho_d.dtype)).sum(dim=0)
+    b_rad = 1.6e-3 * (-torch.expm1(-40.0 * lwp_pbl))
+    b_eff = sfc_buoy_flux + b_rad
     us_safe = torch.clamp(u_star, min=0.02)
-    # Monin-Obukhov length L_M = -u_*^3 / (kappa * B_sfc) where B_sfc = (g/theta_0)*<w'theta_v'>_sfc
-    b_sfc = sfc_buoy_flux
+    # Monin-Obukhov length L_M = -u_*^3 / (kappa * B_eff) where B_eff = B_sfc + B_rad
     b_sfc_nz = torch.where(
-        torch.abs(b_sfc) < 1.0e-9,
-        torch.full_like(b_sfc, 1.0e-9),
-        b_sfc,
+        torch.abs(b_eff) < 1.0e-9,
+        torch.full_like(b_eff, 1.0e-9),
+        b_eff,
     )
     l_mo = -(us_safe ** 3) / (C.VON_KARMAN * b_sfc_nz)
     zeta_int = torch.clamp(z_int / l_mo.unsqueeze(0), -10.0, 5.0)
@@ -512,15 +519,14 @@ def step_mynn_level25(
     # Boundary-layer integral scale L_T = 0.23 * int(q_exc * z dz) / int(q_exc dz) (Eq. 8.145)
     # Subtract background floor q_min and restrict to the PBL envelope (z <= 4 km) so high-top
     # stratospheric layers (z up to 65 km) do not bias L_T to its upper clamp.
-    z_rel_c = z_c - z_w[0:1]
     q_min_vel = math.sqrt(2.0 * TKE_MIN)
     q_exc = torch.clamp(q_vel - q_min_vel, min=0.0) * (z_rel_c <= 4000.0).to(q_vel.dtype)
     l_t_col = 0.23 * (q_exc * z_rel_c * dz_c).sum(dim=0) / torch.clamp((q_exc * dz_c).sum(dim=0), min=1.0e-4)
     l_t_col = torch.clamp(l_t_col, min=20.0, max=500.0)
     l_t = l_t_col.unsqueeze(0).expand_as(q_int)
 
-    # Convective velocity scale q_c = (B_sfc^+ * L_T)^(1/3) and buoyancy scale L_B (Eqs. 8.146, 8.149)
-    q_conv = torch.pow(torch.clamp(b_sfc, min=0.0) * l_t_col, 1.0 / 3.0).unsqueeze(0)
+    # Convective velocity scale q_c = (B_eff^+ * L_T)^(1/3) and buoyancy scale L_B (Eqs. 8.146, 8.149)
+    q_conv = torch.pow(torch.clamp(b_eff, min=0.0) * l_t_col, 1.0 / 3.0).unsqueeze(0)
     n_bv = torch.sqrt(torch.clamp(n2_init, min=1.0e-8))
     lb_base = q_int / n_bv
     lb_conv = (1.0 + 5.0 * torch.sqrt(q_conv / torch.clamp(l_t * n_bv, min=1.0e-6))) * lb_base
