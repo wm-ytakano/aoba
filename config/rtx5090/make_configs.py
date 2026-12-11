@@ -50,6 +50,9 @@ def output(monthly: str) -> dict:
 
 
 DAILY = {("output", "daily_mean_enabled"): True, ("output", "daily_mean_vars"): "sst,prw,olr,precip_mm_day"}
+# V21+ recomputes the AMOC/OHT profiles on the CPU at every CMIP7 sample (~6 s each at G7 x 64 levels),
+# which triples the G6 production time; monthly.zarr already holds the core fields.
+NO_CMIP7 = {("output", "cmip7_output_enabled"): False}
 
 # Minimal atmosphere-ocean coupling: drop material cycles, chemistry, lightning and the upper atmosphere.
 MINIMAL = {("forcing", k): False for k in (
@@ -78,7 +81,7 @@ TARGETS = {
     "ag6z64_og6z32_all_esm.toml": (DEFAULT, "", {("forcing", "ocean_glevel"): 6, ("forcing", "ocean_nz"): 32, **output(CORE_MONTHLY), **DAILY}),
     "earth_g4z64_g7z64_spinup.toml": (SPINUP_PRESET, "", output(CORE_MONTHLY)),
     "minimal_g4z56_g7z64_spinup.toml": (SPINUP_PRESET, MINIMAL_HEADER, {**MINIMAL, **output(MINIMAL_MONTHLY)}),
-    "minimal_ag6z56_og7z64.toml": (DEFAULT, MINIMAL_HEADER, {**MINIMAL, **output(MINIMAL_MONTHLY), **DAILY}),
+    "minimal_ag6z56_og7z64.toml": (DEFAULT, MINIMAL_HEADER, {**MINIMAL, **output(MINIMAL_MONTHLY), **DAILY, **NO_CMIP7}),
 }
 
 

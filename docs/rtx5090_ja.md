@@ -86,6 +86,7 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
 - 本番構成は `config/aoba_default.toml` から海洋の 2 行（`ocean_glevel` / `ocean_nz`）と `[output]` の出力設定（§5）だけを変えたもの。`OG7z64` 構成を使いたい場合は 40 GB 以上の GPU が必要。
 - `config/rtx5090/*.toml` は、`config/rtx5090/make_configs.py` が本家の `config/aoba_default.toml` とプリセットに上書き値を当てて生成している。本家を取り込んだら `python config/rtx5090/make_configs.py` を実行し直す。上書き値を変えるときは、生成されたファイルではなくスクリプトを編集する。
 - 本家 V23.1（2026-12-10 に取り込み）では月次処理が重くなり、最小構成 G4 の短縮積分（`--days-per-year 6`）は 9.3 秒/日から 18.0 秒/日になった。ただし通常の暦では **5.9 秒/日** で、取り込み前（6.2 秒/日）と変わらない。短縮積分は月次処理を高頻度に走らせるため、その分だけ遅く見える。§3 と §6 の実測値は取り込み前のもの。
+- V21 以降、CMIP7 出力（`cmip7_output_enabled = true`）では、5 時間ごとの記録のたびに AMOC の流線関数と海洋熱輸送を CPU で計算し直す（海洋 G7・64 層で 1 回約 6 秒）。このため G6 の本番が 12.5 秒/日から 39 秒/日へ約 3 倍遅くなった（py-spy で計算時間の 72%）。最小構成の本番では CMIP7 出力を止め、12.8 秒/日に戻した。ALL-ESM の本番設定 2 つと本家の既定設定は CMIP7 出力が有効なので、同じ遅さになる。
 - `crm_col_chunk = 0`（自動）のままでよい。
 - 設計上 1 ジョブ = 1 GPU。GPU 1 枚では実験を直列に回す。
 
@@ -120,7 +121,7 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
   - 3D：`temp`, `u_zonal`, `v_merid`, `q_v`, `ocn_temp`, `ocn_sal`
 - 外したもの：3D 海洋 BGC（`ocn_dic`, `ocn_alk`, `ocn_no3`, `ocn_o2`）、3D 海流（`ocn_u_zonal`, `ocn_v_merid`, `ocn_w_vel`）、`pres`, `o3_vmr` などのオゾン、雷・スプライト・TLE、OSSP シャドウ診断など。
 - `snapshots_enabled = false`, `highfreq_enabled = false`
-- `cmip7_vars = "tas,pr,rlut,rsut,rsdt,ts,psl,clt,hfls,hfss,tos,siconc"`。3D 変数は使わないので `cmip7_include_plev19 = false`, `cmip7_include_ocean_3d = false` にした。スピンアップ構成はプリセットと同じく `cmip7_output_enabled = false`。
+- `cmip7_vars = "tas,pr,rlut,rsut,rsdt,ts,psl,clt,hfls,hfss,tos,siconc"`。3D 変数は使わないので `cmip7_include_plev19 = false`, `cmip7_include_ocean_3d = false` にした。スピンアップ構成はプリセットと同じく `cmip7_output_enabled = false`。最小構成の本番 `minimal_ag6z56_og7z64.toml` も `cmip7_output_enabled = false` にした（§4 の V23.1 の注を参照）。
 
 変数を足したい場合は、各 TOML の `monthly_mean_vars` に名前を追加する。ストアごとの全変数名は、`*_vars` を空にして短い積分を行い `xarray.open_zarr(...).data_vars` で確認できる。
 
