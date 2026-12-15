@@ -2373,7 +2373,7 @@ $$
 
 ### 10.7 予報 3D 水安定同位体 ($\mathrm{H}_2^{18}\mathrm{O}$, $\mathrm{HDO}$, `src/aoba/water_isotopes.py`)
 
-`enable_water_isotopes = true` 時、VSMOW 規格化 3D 重水蒸気 $(q_v^{18}, q_v^{\mathrm{D}})$ を SCVT FCT 移流し、千分率同位体比偏差 $\delta_x$ [‰] および重水素過剰 $d$ を診断する。液–気平衡分別は Majoube (1971)、氷–気平衡分別は Majoube (1971) / Merlivat & Nief (1967) に Jouzel & Merlivat (1984) の過飽和度 $S_i$ 依存動的分別係数（拡散比 $(D/D')_{18}=1.0285, (D/D')_{\mathrm{D}}=1.0251$）を組み合わせ、$253.15\text{–}273.15\ \mathrm{K}$ で線形混合する：
+`enable_water_isotopes = true` 時、VSMOW 規格化 3D 重水蒸気 $(q_v^{18}, q_v^{\mathrm{D}})$ を SCVT FCT 移流し（比の整合と保存性は本節末尾を参照）、千分率同位体比偏差 $\delta_x$ [‰] および重水素過剰 $d$ を診断する。液–気平衡分別は Majoube (1971)、氷–気平衡分別は Majoube (1971) / Merlivat & Nief (1967) に Jouzel & Merlivat (1984) の過飽和度 $S_i$ 依存動的分別係数（拡散比 $(D/D')_{18}=1.0285, (D/D')_{\mathrm{D}}=1.0251$）を組み合わせ、$253.15\text{–}273.15\ \mathrm{K}$ で線形混合する：
 
 $$
 \begin{aligned}
@@ -2384,30 +2384,49 @@ $$
 
 $$
 \begin{aligned}
-S_i &= 1 + 0.003\,\operatorname{clamp}(273.15 - T,\ 0,\ 60), \\
+S_i &= 1 + 0.0042\,\operatorname{clamp}(273.15 - T,\ 0,\ 60), \\
 \alpha_{i,x} &= \alpha_{i,x}^{\mathrm{eq}}\,\frac{S_i}{1 + \alpha_{i,x}^{\mathrm{eq}}(S_i - 1)(D/D')_x}, \\
-R_{\mathrm{evap,ocn},x} &= \frac{\alpha_{\ell,\mathrm{sfc},x}^{-1} - h R_{0,x}}{1 - h}(1 - k_x)
+R_{\mathrm{evap,ocn},x} &= \frac{\alpha_{\ell,\mathrm{sfc},x}^{-1} - h_s R_{0,x}}{1 - h_s}(1 - k_x), \qquad h_s = \operatorname{clamp}\!\left(\frac{q_{v,0}}{0.98\,q_{\mathrm{sat}}(T_{\mathrm{ocn}}, p_s)},\ 0.05,\ 0.94\right)
 \end{aligned} \tag{10.10}
 $$
 
-海面蒸発には Craig & Gordon (1965) および Merlivat & Jouzel (1979) の風速依存動的分別（滑面域 $U_{10} < 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=0.0060$、粗面域 $U_{10} \ge 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=\operatorname{clamp}(0.000285\,U_{10}+0.00082, 0.0028, 0.012)$、$k_{\mathrm{D}} = 0.88\,k_{18}$）を適用し、陸面蒸発散は非分別蒸散（$1 - f_{\mathrm{bare}}$）と Craig–Gordon 分別を伴う裸地土壌蒸発（$f_{\mathrm{bare}} = \exp(-0.5\,\mathrm{LAI})$, $k_{18,\mathrm{soil}} = 0.0120$）に分離する。対流圏（$z < 14\ \mathrm{km}$）の凝結除去による同位体枯渇は、凝結前比湿比に対する層別残存比 $f_{\mathrm{rem},k} = q_{v,k}^{\mathrm{new}}/q_{v,k}^{\mathrm{old}}$（または気柱降水消費量近似）に基づく厳密 Rayleigh 蒸留解析解で更新し、降雪 $\delta^{18}\mathrm{O}_{\mathrm{snow}}, \delta\mathrm{D}_{\mathrm{snow}}$ を氷床コア比較用診断場へ上限 $\mathrm{SWE}_{\max} = 1000\ \mathrm{kg\ m^{-2}}$ で質量加重積算する：
+海面蒸発には Craig & Gordon (1965) および Merlivat & Jouzel (1979) の風速依存動的分別（滑面域 $U_{10} < 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=0.0060$、粗面域 $U_{10} \ge 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=\operatorname{clamp}(0.000285\,U_{10}+0.00082, 0.0028, 0.012)$、$k_{\mathrm{D}} = 0.88\,k_{18}$）を適用する。湿度 $h_s$ は海面水温 $T_{\mathrm{ocn}}$ における海水上の飽和に対する値、すなわちバルク蒸発 $E \propto q_{\mathrm{sat}}(T_{\mathrm{ocn}})(1 - h_s)$ を決める比とし（`ocean_surface_humidity`）、地表付近の気温基準の相対湿度は裸地土壌と落下雨滴にのみ用いる。陸面蒸発散は非分別蒸散（$1 - f_{\mathrm{bare}}$）と Craig–Gordon 分別を伴う裸地土壌蒸発（$f_{\mathrm{bare}} = \exp(-0.5\,\mathrm{LAI})$, $k_{18,\mathrm{soil}} = 0.0120$）に分離する。カラム内の同位体は保存的なフラックス形式で更新する。物理過程前後の水蒸気変化を、地表蒸発 $E$、正味の層間水蒸気フラックス $F$、正味凝結 $C$（対流圏 $z < 14\ \mathrm{km}$ に重み $w_k$, $\sum_k w_k = 1$ で配分）に分解し、それぞれの水フラックスに風上側の同位体比 $R_{\mathrm{up}}$ を乗せて、対角優位な三重対角系として陰的に解く（比のクランプは用いない）。降雪 $\delta^{18}\mathrm{O}_{\mathrm{snow}}, \delta\mathrm{D}_{\mathrm{snow}}$ を氷床コア比較用診断場へ上限 $\mathrm{SWE}_{\max} = 1000\ \mathrm{kg\ m^{-2}}$ で質量加重積算する：
 
 $$
 \begin{aligned}
-f_{\mathrm{rem}} &= \exp\!\left(-\frac{(P_{\mathrm{rain}} + P_{\mathrm{snow}})\Delta t}{\mathrm{CWV}}\right), \\
-R_{k,x}^{n+1} &= R_{k,x}^n\,f_{\mathrm{rem}}^{\alpha_{\mathrm{eff},k,x} - 1}
+C &= E\Delta t - \sum_k \Delta m_k, \qquad C_k = w_k C, \qquad \Delta m_k = (q_{v,k}^{n+1} - q_{v,k}^{\ast})\,\rho_{d,k}\Delta z_k, \\
+F_{k-1/2} &= F_{k+1/2} + \Delta m_k + C_k, \qquad F_{\mathrm{top}} = 0, \\
+m_k^{n+1}R_k^{n+1} &= m_k^{\ast}R_k^{\ast} + F_{k-1/2}R_{\mathrm{up}} - F_{k+1/2}R_{\mathrm{up}} - \alpha_{\mathrm{eff},k}\,C_k^{+}R_k^{n+1} + C_k^{-}R_{\mathrm{cond}} + \delta_{k0}\,E\Delta t\,R_{\mathrm{evap}}^{n+1} \\
+&\quad + X_{k-1/2}\,(R_{k-1} - R_k)^{n+1} - X_{k+1/2}\,(R_k - R_{k+1})^{n+1}, \qquad X_{k+1/2} = \frac{\Delta t\,\rho_d K_h}{\Delta z}\,\min(q_{v,k},\ q_{v,k+1})
 \end{aligned} \tag{10.11}
 $$
 
-未飽和な雲底下大気中を落下する液相雨滴には Stewart (1975) / Risi et al. (2008) の部分再蒸発・拡散交換（$f_{\mathrm{drop}} = 1 - f_{\mathrm{reevap}}$, $\kappa_x = (D/D')_x^{0.58}$, $P_{\mathrm{ref}} = 1.5\times 10^{-4}\ \mathrm{kg\ m^{-2}\ s^{-1}}$）、最下層水蒸気平衡比 $\alpha_{\ell,0,x} R_{0,x}$ への同位体拡散平衡混合 $f_{\mathrm{eq}}$、および最下層水蒸気への質量保存還元を適用し、熱帯雨量効果および乾燥域での降水重水素過剰低下を再現する：
+$X$ は乱流による双方向の交換量である。MYNN は水蒸気をフラックス $c\,(q_{v,k} - q_{v,k+1})$, $c = \Delta t\,\rho_d K_h/\Delta z$ で混合し、これに対応する同位体フラックス $c\,(q_{v,k}R_k - q_{v,k+1}R_{k+1})$ は、風上側の比を運ぶ正味フラックス（すでに $F$ に含まれる）と $c\min(q_{v,k}, q_{v,k+1})(R_k - R_{k+1})$ の和に厳密に等しい。この項は正味の水を運ばず、親格子の MYNN が返す $K_h$ と混合後の水蒸気を用い（`turbulent_exchange_mass`）、気象場には影響しない。対流の上昇流・下降流は、引き続き正味フラックス $F$ としてのみ同位体を運ぶ。
+
+未飽和な雲底下大気中を落下する液相雨滴には Stewart (1975) / Risi et al. (2008) の部分再蒸発・拡散交換（$f_{\mathrm{drop}} = 1 - f_{\mathrm{reevap}}$, $\kappa_x = (D/D')_x^{0.58}$, $P_{\mathrm{ref}} = 1.5\times 10^{-4}\ \mathrm{kg\ m^{-2}\ s^{-1}}$）、最下層水蒸気平衡比 $\alpha_{\ell,0,x} R_{0,x}$ への同位体拡散平衡混合 $f_{\mathrm{eq}}$ を適用し、雨滴が得た同位体を雲底下（$z < 1.5\ \mathrm{km}$, 水蒸気量 $M_{\mathrm{sub}}$）の水蒸気から過不足なく差し引いて、熱帯雨量効果および乾燥域での降水重水素過剰低下を再現する：
 
 $$
 \begin{aligned}
 f_{\mathrm{reevap}} &= \frac{P_{\mathrm{rain}}}{P_{\mathrm{rain}} + P_{\mathrm{snow}}}\,\operatorname{clamp}\!\left(\frac{0.35(1 - h_{\mathrm{sub}})}{1 + P_{\mathrm{rain}}/P_{\mathrm{ref}}},\ 0,\ 0.45\right), \\
-\gamma_x &= \frac{\alpha_{\ell,0,x}\,h_{\mathrm{sub}}}{1 - \alpha_{\ell,0,x}\kappa_x(1 - h_{\mathrm{sub}})}, \qquad \beta_x = \frac{1 - \alpha_{\ell,0,x}\kappa_x(1 - h_{\mathrm{sub}})}{\alpha_{\ell,0,x}\kappa_x(1 - h_{\mathrm{sub}})}, \\
-R_{\mathrm{drop},x} &= (1 - f_{\mathrm{eq}})\Big[\gamma_x R_{0,x} + (R_{\mathrm{cond},x} - \gamma_x R_{0,x})\,f_{\mathrm{drop}}^{\beta_x}\Big] + f_{\mathrm{eq}}\,\alpha_{\ell,0,x} R_{0,x}
+\gamma_x &= \frac{\alpha_{\ell,0,x}\,h_{\mathrm{sub}}}{1 - \alpha_{\ell,0,x}\kappa_x(1 - h_{\mathrm{sub}})}, \qquad \beta_x = \frac{1 - \alpha_{\ell,0,x}\kappa_x(1 - h_{\mathrm{sub}})}{\alpha_{\ell,0,x}\kappa_x(1 - h_{\mathrm{sub}})},
+\end{aligned}
+$$
+
+$$
+\begin{aligned}
+R_{\mathrm{drop},x} &= a_x R_{\mathrm{sub},x}^{\mathrm{new}} + b_x R_{\mathrm{cond},x}, \qquad
+a_x = (1 - f_{\mathrm{eq}})\gamma_x\big(1 - f_{\mathrm{drop}}^{\beta_x}\big) + f_{\mathrm{eq}}\alpha_{\ell,0,x}, \qquad b_x = (1 - f_{\mathrm{eq}})f_{\mathrm{drop}}^{\beta_x}, \\
+R_{\mathrm{sub},x}^{\mathrm{new}} &= R_{\mathrm{sub},x} + \frac{P_{\mathrm{rain}}\Delta t\,\big[(1 - b_x)R_{\mathrm{cond},x} - a_x R_{\mathrm{sub},x}\big]}{M_{\mathrm{sub}} + P_{\mathrm{rain}}\Delta t\,a_x}
 \end{aligned} \tag{10.12}
 $$
+
+以上により、カラム水蒸気の同位体量 $I = \sum_k m_k R_k$ は丸め誤差の範囲で次の収支を満たす。$S$ は雲凝結物の貯留変化で、凝結物の同位体は予報しないため、その比は $R_{\mathrm{cond}}$ で近似する：
+
+$$
+I^{n+1} - I^{\ast} = R_{\mathrm{evap}}E\Delta t - R_{\mathrm{precip}}P\Delta t - R_{\mathrm{cond}}S, \qquad S = (E - P)\Delta t - \sum_k \Delta m_k \tag{10.13}
+$$
+
+移流では、予報量 $q_v = q_n - q_c - q_i$ が残差として決まるため、同位体と同じ FCT・渦混合を施した随伴水蒸気 $q_v^{\ast}$ を併せて輸送し、$R^{\ast} = q_v^{x}/q_v^{\ast}$ と上式の始値に用いる。さらに FCT リミッタが湿度の急変域に作る偽の極値を、移流前の自セル・隣接セル・上下層の比の範囲へ制限し、超過分を同じカラム内へ質量保存で再配分する（CAAS; Bradley et al., 2019）。戻し先の余裕が足りないカラムでは全層の比を一律の倍率で調整し、雨滴による除去も雲底下各層の比に比例させるため、比は常に正に保たれる。実装は `limit_tracer_ratio_caas`・`mix_scalars_like_qn`（`src/aoba/scvt_dynamics.py`）、収支の検証は `tests/test_water_isotope_budget.py` にある。海水の同位体比は $R = 1$ に固定し、土壌水は直近の降水の $\delta$ の 0.85 倍で代用する。
 
 ---
 
