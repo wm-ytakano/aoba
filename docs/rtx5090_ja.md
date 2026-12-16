@@ -112,10 +112,11 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
 
 3 つの TOML すべてで次のように設定した。
 
-- `monthly_mean_vars`（53 変数）
+- `monthly_mean_vars`（57 変数）
   - 2D 大気・放射：`asr`, `olr`, `clt`, `lwp`, `iwp`, `prw`, `precip_mm_day`, `precip_snow_mm_day`, `evap_mm_day`, `lw_dn_sfc`, `sw1_dir_sfc`, `sw1_dif_sfc`, `sw2_dir_sfc`, `sw2_dif_sfc`, `tau_x_sfc`, `tau_y_sfc`
   - 地表・海氷・積雪・土壌水：`t_canopy`, `t_ocean_ml`, `m_seaice`, `siconc`, `sithick`, `swe_land`, `w_root`, `runoff_total`
   - エアロゾル：`aod_ss`, `aod_so4`, `aod_bc`, `aod_oc`, `dust_col_kgm2`
+  - 降水同位体（降水量重みつき平均）：`precip_iso_mm_day`, `d18o_precip_pw_permil`, `dd_precip_pw_permil`, `dexcess_precip_pw_permil`
   - 陸域生態系・炭素：`lai`, `gpp`, `npp_land`, `nbp_land`, `c_veg`, `c_soil`, `fire_c_flux`, `h_canopy`, `f_evg`, `f_c4`, `koppen_code`, `koppen_major`
   - 海洋 2D：`ocn_eta`, `ocn_sss`, `ocn_h_bl`, `ocn_fgco2`, `ocn_intpp`, `ocn_chl_sfc`
   - 3D：`temp`, `u_zonal`, `v_merid`, `q_v`, `ocn_temp`, `ocn_sal`

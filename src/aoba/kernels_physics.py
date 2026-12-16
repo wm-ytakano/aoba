@@ -6919,15 +6919,17 @@ kernel void crm_distill_closure_col(
     device const float* sfc_5        [[buffer(12)]], // [5, N]: [temp_sfc, shf, evap, tau_x, tau_y]
     device float* out_prof           [[buffer(13)]], // [9, nz, N]
     device float* out_scal           [[buffer(14)]], // [3, N]: [p_rain, p_snow, f_prec]
-    constant ulong4& u_dim           [[buffer(15)]], // [nz, N, is_soa, 0]
+    constant ulong4& u_dim           [[buffer(15)]], // [nz, N, is_soa, write out_flux]
     constant float4& f_p0            [[buffer(16)]], // [dt, cp_d, l_v0, l_f0]
     constant float4& f_p1            [[buffer(17)]], // [rv_rd, p_ref, t_frz, eps_w]
     constant float4& f_p2            [[buffer(18)]], // [r_v_gas, e_tr, t_ice_all, t_span_mixed]
+    device float* out_flux           [[buffer(19)]], // [11, nz, N] internal water fluxes (layout: WATER_FLUX_PLANES) or dummy
     uint c                           [[thread_position_in_grid]]
 ) {
     uint nz = uint(u_dim.x);
     uint N = uint(u_dim.y);
     bool is_soa = (u_dim.z != 0ul);
+    bool has_flux = (u_dim.w != 0ul);
     if (c >= N || nz == 0u) return;
 
     float dt = f_p0.x;
@@ -7121,6 +7123,13 @@ kernel void crm_distill_closure_col(
         }
     }
 
+    if (has_flux) {
+        for (uint k = 0u; k < nz; ++k) {
+            ulong idx = ulong(k) * N_u + c_u;
+            for (ulong f = 1ul; f < 6ul; ++f) out_flux[f * plane + idx] = 0.0f;
+        }
+    }
+
     // Pass 1c: non-local moist-adiabatic entraining plume (V16k-MSE)
     float inv_pbl_g = 1.0f / (0.08f * ex0);
     float inv_pbl_pl = 1.0f / (0.060f * ex0);
@@ -7215,6 +7224,13 @@ kernel void crm_distill_closure_col(
                 float q_u_next = max(q_u_mix - dq_out_u, 0.0f);
                 float th_u_next = th_u_mix + (le_u1 / (cp_d * ex_safe_k1)) * dq_out_u;
 
+                if (has_flux) {
+                    out_flux[1u * plane + idx] = m_up;
+                    out_flux[2u * plane + idx] = w_keep;
+                    out_flux[3u * plane + idx] = dq_cond_u;
+                    out_flux[4u * plane + idx] = dq_out_u;
+                    out_flux[5u * plane + idx] = t_u1;
+                }
                 float qnb1 = qnb_col[k + 1u];
                 rp1_s[k] = m_up * (q_u_mix - qnb1);
                 fqup_col[k] = m_up * (q_u_next - qnb1);
@@ -7454,6 +7470,12 @@ kernel void crm_distill_closure_col(
             p_ice_out_fin += dm * q_ice_out_k;
             denom_melt_w += cp_d * dm * wm_k;
 
+            if (has_flux) {
+                out_flux[6u * plane + idx] = q_cond_tot;
+                out_flux[7u * plane + idx] = q_out_strat;
+                out_flux[8u * plane + idx] = dm * max(qp_avail - qp_n, 0.0f);
+                out_flux[10u * plane + idx] = t_eq;
+            }
             rp1_s[k] = q_cond_tot + q_out_pl_k;
             rp0_s[k] = d_temp_tr_k;
             qp_p_col[k] = q_ice_out_k;
@@ -7490,6 +7512,12 @@ kernel void crm_distill_closure_col(
             qi_n = qi0 * (1.0f - frac_rm);
             qv_n = qv0 + dq_sub_str;
             qn_n = qv_n + qc_n + qi_n;
+            if (has_flux) {
+                out_flux[6u * plane + idx] = qc_n + qi_n;
+                out_flux[7u * plane + idx] = 0.0f;
+                out_flux[8u * plane + idx] = 0.0f;
+                out_flux[10u * plane + idx] = t_post_ls2;
+            }
             if (k < 64u) {
                 rp1_s[k] = 0.0f;
                 rp0_s[k] = 0.0f;
@@ -7499,6 +7527,10 @@ kernel void crm_distill_closure_col(
                 teq_col[k] = 280.0f;
             }
             out_prof[8u * plane + idx] = 0.0f;
+        }
+        if (has_flux) {
+            out_flux[idx] = qn0;
+            out_flux[9u * plane + idx] = 0.0f;
         }
         fq_below = fq_up_k;
         hf_below = hf_above;
@@ -7538,6 +7570,7 @@ kernel void crm_distill_closure_col(
             p_down = max(p_down - dm_c_col[k] * dq_evap_k, 0.0f);
             out_prof[3u * plane + idx] = qv_k + dq_evap_k;
             out_prof[1u * plane + idx] += dq_evap_k;
+            if (has_flux) out_flux[9u * plane + idx] = dq_evap_k;
             rp1_s[k] -= dq_evap_k;
             float dq_sub_ice = dq_evap_k * (1.0f - om_eq);
             qp_p_col[k] -= dq_sub_ice;
@@ -10210,6 +10243,186 @@ kernel void water_isotopes_col(
     sfc_io[3u * nc + c]= d18_s_new;
     sfc_io[4u * nc + c]= dd_s_new;
     sfc_io[5u * nc + c]= min(w_new, 1000.0f);
+}
+
+// Twin of `_step_convective_isotopes_core` (aoba/water_isotopes.py): isotopes follow the host closure's own updraft,
+// compensating subsidence, layer condensation and falling precipitation. Sums are anomalies mass * (R - 1).
+kernel void water_isotopes_conv_col(
+    device float* q18_io           [[buffer(0)]],   // [nz, nc] in/out
+    device float* qd_io            [[buffer(1)]],   // [nz, nc] in/out
+    device float* sfc_io           [[buffer(2)]],   // [6, nc]: d18p, ddp, dex, d18s, dds, snow_w
+    device const float* q_n        [[buffer(3)]],   // [nz, nc] total water after the closure
+    device const float* rho_d      [[buffer(4)]],   // [nz, nc]
+    device const float* dz_c       [[buffer(5)]],   // [nz, nc]
+    device const float* sfc_in     [[buffer(6)]],   // [2, nc]: rain, snow [kg m^-2 s^-1]
+    device const float* flux       [[buffer(7)]],   // [11, nz, nc] WATER_FLUX_PLANES
+    constant ulong4& u_dim         [[buffer(8)]],   // [nz, nc, max_substeps, 0]
+    constant float4& f_p0          [[buffer(9)]],   // [dt, kappa_drop_18, kappa_drop_d, t_ice_all]
+    constant float4& f_p1          [[buffer(10)]],  // [r_v_gas, e_triple, melt_half_width, z_subcloud]
+    uint c [[thread_position_in_grid]])
+{
+    uint nz = uint(u_dim.x);
+    uint nc = uint(u_dim.y);
+    if (c >= nc || nz == 0u || nz > 64u) return;
+    float dt = f_p0.x;
+    float t_ice_all = f_p0.w;
+    ulong plane = ulong(nz) * ulong(nc);
+#define WF(f_idx, k_idx) flux[ulong(f_idx) * plane + ulong(k_idx) * ulong(nc) + ulong(c)]
+
+    float dmk[64];
+    float qt[64];
+    float dw[64];
+    float lo[64];
+
+    // 1. Water moved by the updraft in one step, and the sub-steps that keep every layer positive
+    for (uint k = 0u; k < nz; ++k) {
+        uint idx = k * nc + c;
+        dmk[k] = max(rho_d[idx] * dz_c[idx], 1.0e-12f);
+        qt[k] = WF(0u, k);
+        dw[k] = 0.0f;
+        lo[k] = 0.0f;
+    }
+    float q_u = 0.0f;
+    for (uint k = 0u; k + 1u < nz; ++k) {
+        float m = WF(1u, k);
+        float wkp = WF(2u, k);
+        float q_mix = wkp * q_u + (1.0f - wkp) * qt[k];
+        q_u = max(q_mix - WF(4u, k), 0.0f);
+        dw[k] -= m * (q_mix - qt[k + 1u]);
+        dw[k + 1u] += m * (q_u - qt[k + 1u]);
+        lo[k] += m * (1.0f - wkp) * qt[k];
+        lo[k + 1u] += m * qt[k + 1u];
+    }
+    float rmax = 0.0f;
+    for (uint k = 0u; k < nz; ++k) {
+        float w0 = qt[k] * dmk[k];
+        rmax = max(rmax, lo[k] / max(min(w0, w0 + dw[k]), 1.0e-12f * dmk[k]));
+    }
+    float n_sub = clamp(ceil(rmax / 0.9f), 1.0f, float(uint(u_dim.z)));
+    float act = 1.0f / n_sub;
+    uint n_it = uint(n_sub);
+
+    float x_prec[2];
+    float a_tot[64];
+    float a_pl[64];
+    float xk[64];
+    float xc_out[64];
+    for (uint s = 0u; s < 2u; ++s) {
+        bool is_d = (s == 1u);
+        device float* q_io = is_d ? qd_io : q18_io;
+        float kappa = is_d ? f_p0.z : f_p0.y;
+
+        for (uint k = 0u; k < nz; ++k) {
+            a_tot[k] = (q_io[k * nc + c] - qt[k]) * dmk[k];
+            a_pl[k] = 0.0f;
+        }
+
+        // 2. Updraft in closed-system equilibrium with its condensate, and compensating subsidence
+        for (uint j = 0u; j < n_it; ++j) {
+            for (uint k = 0u; k < nz; ++k) {
+                xk[k] = a_tot[k] / max(qt[k] * dmk[k] + float(j) * act * dw[k], 1.0e-15f * dmk[k]);
+            }
+            float qu = 0.0f;
+            float au = 0.0f;
+            for (uint k = 0u; k + 1u < nz; ++k) {
+                float m = WF(1u, k) * act;
+                if (m <= 0.0f) { qu = 0.0f; au = 0.0f; continue; }
+                float wkp = WF(2u, k);
+                float dqc = WF(3u, k);
+                float dqo = WF(4u, k);
+                float a18, ad, a18_l, ad_l;
+                _iso_eq_factors(WF(5u, k), t_ice_all, a18, ad, a18_l, ad_l);
+                float am1 = (is_d ? ad : a18) - 1.0f;
+                float q_mix = wkp * qu + (1.0f - wkp) * qt[k];
+                float a_mix = wkp * au + (1.0f - wkp) * qt[k] * xk[k];
+                float x_vu = (a_mix - am1 * dqc) / max(q_mix + am1 * dqc, 1.0e-15f);
+                float a_o = dqo * ((1.0f + am1) * x_vu + am1);
+                qu = max(q_mix - dqo, 0.0f);
+                au = a_mix - a_o;
+                float down = qt[k + 1u] * xk[k + 1u];
+                a_tot[k] -= m * (a_mix - down);
+                a_tot[k + 1u] += m * (au - down);
+                a_pl[k + 1u] += m * a_o;
+            }
+        }
+
+        // 3. Condensation of each layer in equilibrium with the remaining vapor, 4. falling precipitation
+        for (uint k = 0u; k < nz; ++k) {
+            float a18, ad, a18_l, ad_l;
+            _iso_eq_factors(WF(10u, k), t_ice_all, a18, ad, a18_l, ad_l);
+            float am1 = (is_d ? ad : a18) - 1.0f;
+            float w_c = WF(6u, k) * dmk[k];
+            float w_v = max(max(q_n[k * nc + c] - max(WF(6u, k) - WF(7u, k), 0.0f), 0.0f) - WF(9u, k), 0.0f) * dmk[k];
+            xk[k] = (a_tot[k] - am1 * w_c) / max(w_v + (1.0f + am1) * w_c, 1.0e-15f * dmk[k]);
+            xc_out[k] = (1.0f + am1) * xk[k] + am1;
+        }
+        float p = 0.0f;
+        float ap = 0.0f;
+        for (int ki = int(nz) - 1; ki >= 0; --ki) {
+            uint k = uint(ki);
+            uint idx = k * nc + c;
+            float w_s = WF(7u, k) * dmk[k];
+            float w_o = w_s + ((k > 0u) ? (WF(1u, k - 1u) * WF(4u, k - 1u)) : 0.0f);
+            float x_p = (w_o > 1.0e-12f) ? ((w_s * xc_out[k] + a_pl[k]) / w_o) : xc_out[k];
+            float pf = WF(8u, k);
+            float cld = max(WF(6u, k) - WF(7u, k), 0.0f);  // cloud that stays in the layer
+            float q_vn = max(q_n[idx] - cld, 0.0f);
+            p += pf;
+            ap += pf * x_p;
+            float x_n = xk[k];
+            if (p > 1.0e-12f) {
+                float t = WF(10u, k);
+                float dqe = WF(9u, k);
+                float qv_pre = max(q_vn - dqe, 0.0f);
+                float tc = max(t, 160.0f) - 273.15f;
+                float es = f_p1.y * exp(17.67f * tc / (tc + 243.50f));
+                float h = clamp(rho_d[idx] * qv_pre * f_p1.x * t / es, 0.25f, 0.98f);
+                float f_liq = clamp(0.5f + 0.5f * (t - 273.15f) / f_p1.z, 0.0f, 1.0f);
+                float a18, ad, a18_l, ad_l;
+                _iso_eq_factors(t, t_ice_all, a18, ad, a18_l, ad_l);
+                float al = is_d ? ad_l : a18_l;
+                float e = min(dqe * dmk[k], p);
+                float pr = p - e;
+                float rate = p / dt;
+                float one_m_h = 1.0f - h;
+                float ak = al * kappa;
+                float den_s = max(1.0f - ak * one_m_h, 0.10f);
+                float ln_f = log(clamp(pr / p, 1.0e-6f, 1.0f));
+                float pw = exp(max(den_s / (ak * one_m_h) * ln_f, -40.0f));
+                float f_tot = min(rate / (rate + 1.5e-4f), 0.85f) * h;
+                float f_eq = 1.0f - exp(log(1.0f - f_tot) * dz_c[idx] / f_p1.w);
+                float ex_a = f_liq * ((1.0f - f_eq) * (al * h / den_s) * (1.0f - pw) + f_eq * al);
+                float ex_b = f_liq * (1.0f - f_eq) * pw + (1.0f - f_liq);
+                float xl = ap / p;
+                float w_v = qv_pre * dmk[k];
+                x_n = (w_v * xk[k] + xl * (p - pr * ex_b) + pr * (1.0f - ex_a - ex_b))
+                      / max(w_v + e + pr * ex_a, 1.0e-15f * dmk[k]);
+                ap = pr * (ex_a * x_n + ex_b * xl + (ex_a + ex_b - 1.0f));
+                p = pr;
+            }
+            // Vapor and the cloud that stays are carried on as one
+            x_n = (q_vn * x_n + cld * xc_out[k]) / max(q_vn + cld, 1.0e-15f);
+            q_io[idx] = (1.0f + x_n) * max(q_n[idx], 0.0f);
+        }
+        x_prec[s] = ap / max(p, 1.0e-12f);
+    }
+#undef WF
+
+    float rain = max(sfc_in[c], 0.0f);
+    float snow = max(sfc_in[nc + c], 0.0f);
+    if (rain + snow > 1.0e-8f) {
+        float d18 = x_prec[0] * 1000.0f;
+        float dd = x_prec[1] * 1000.0f;
+        float dsnow = snow * dt;
+        float w_new = clamp(sfc_io[5u * nc + c], 0.0f, 1000.0f) + dsnow;
+        float a_sn = (w_new > 1.0e-9f) ? (dsnow / w_new) : 0.0f;
+        sfc_io[c] = d18;
+        sfc_io[nc + c] = dd;
+        sfc_io[3u * nc + c] += (d18 - sfc_io[3u * nc + c]) * a_sn;
+        sfc_io[4u * nc + c] += (dd - sfc_io[4u * nc + c]) * a_sn;
+        sfc_io[5u * nc + c] = min(w_new, 1000.0f);
+    }
+    sfc_io[2u * nc + c] = sfc_io[nc + c] - 8.0f * sfc_io[c];
 }
 
 // Conservative SCVT Voronoi ocean swell energy & period diffusion step on open-ocean cells
@@ -12978,6 +13191,7 @@ def run_crm_distill_closure_metal(
     tau_y: torch.Tensor,
     dt: float,
     is_soa: bool = False,
+    want_flux: bool = False,
 ) -> dict[str, torch.Tensor]:
     nz, n_col = rho_d.shape
     dev = rho_d.device
@@ -12985,6 +13199,7 @@ def run_crm_distill_closure_metal(
     sfc_5 = torch.stack([temp_sfc, shf, evap, tau_x, tau_y], dim=0).contiguous()
     out_prof = torch.empty((9, nz, n_col), device=dev, dtype=dtype)
     out_scal = torch.empty((3, n_col), device=dev, dtype=dtype)
+    out_flux = torch.empty((11, nz, n_col) if want_flux else (1,), device=dev, dtype=dtype)
     lib.crm_distill_closure_col(
         raw_prof.contiguous(), raw_scal.contiguous(),
         rho_d.contiguous(), dz_c.contiguous(), exner.contiguous(),
@@ -12992,13 +13207,14 @@ def run_crm_distill_closure_metal(
         qp_pre.contiguous(), qc_pre.contiguous(), qi_pre.contiguous(),
         u_pre.contiguous(), v_pre.contiguous(), sfc_5,
         out_prof, out_scal,
-        [nz, n_col, 1 if is_soa else 0, 0],
+        [nz, n_col, 1 if is_soa else 0, 1 if want_flux else 0],
         [float(dt), float(C.CP_D), float(C.L_V0), float(C.L_F0)],
         [float(C.RV_OVER_RD), float(C.P_REF), float(C.T_FREEZE), float(C.EPS_WATER)],
         [float(C.R_V), float(C.E_TRIPLE), float(C.T_ICE_ALL), float(C.T_LIQ_ALL - C.T_ICE_ALL)],
+        out_flux,
         threads=n_col,
     )
-    return {
+    out = {
         "theta_m": out_prof[0],
         "q_n": out_prof[1],
         "q_p": out_prof[2],
@@ -13012,6 +13228,9 @@ def run_crm_distill_closure_metal(
         "f_cld": out_prof[8],
         "f_prec": out_scal[2],
     }
+    if want_flux:
+        out["water_flux"] = out_flux
+    return out
 
 
 def run_rad_distill_extract_metal(
@@ -13278,14 +13497,14 @@ def run_meso_mol_diff_metal(
 
 def run_water_isotopes_metal(
     lib: Any,
-    q_v_18o: torch.Tensor,
-    q_v_hdo: torch.Tensor,
+    q_n_18o: torch.Tensor,
+    q_n_hdo: torch.Tensor,
     d18o_precip: torch.Tensor,
     dd_precip: torch.Tensor,
     d18o_snow: torch.Tensor,
     dd_snow: torch.Tensor,
     snow_iso_weight: torch.Tensor,
-    q_v: torch.Tensor,
+    q_n: torch.Tensor,
     temp_c: torch.Tensor,
     rho_d: torch.Tensor,
     dz_c: torch.Tensor,
@@ -13301,14 +13520,14 @@ def run_water_isotopes_metal(
     surf_ocean_id: int,
     kappa_drop_18o: float,
     kappa_drop_hdo: float,
-    qv_old: torch.Tensor | None = None,
+    qn_old: torch.Tensor | None = None,
     h_ocn: torch.Tensor | None = None,
     mix_m: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    nz, nc = q_v.shape
-    dev = q_v.device
-    q18_io = q_v_18o.contiguous().clone()
-    qd_io = q_v_hdo.contiguous().clone()
+    nz, nc = q_n.shape
+    dev = q_n.device
+    q18_io = q_n_18o.contiguous().clone()
+    qd_io = q_n_hdo.contiguous().clone()
     z0 = torch.zeros((nc,), device=dev, dtype=torch.float32)
     sfc_io = torch.stack([d18o_precip, dd_precip, z0, d18o_snow, dd_snow, snow_iso_weight], dim=0).contiguous()
     is_ocn = (surf_type == surf_ocean_id).to(torch.float32)
@@ -13319,13 +13538,13 @@ def run_water_isotopes_metal(
         flags |= 2
     if lai_cell is not None:
         flags |= 4
-    if qv_old is not None:
+    if qn_old is not None:
         flags |= 8
     if h_ocn is not None:
         flags |= 16
     if mix_m is not None:
         flags |= 32
-    qv_old_b = qv_old.contiguous() if qv_old is not None else q_v.contiguous()
+    qn_old_b = qn_old.contiguous() if qn_old is not None else q_n.contiguous()
     sfc_in = torch.stack([
         is_ocn, t_sfc, evap_cell, rain_cell, snow_cell,
         rh_sfc if rh_sfc is not None else z0,
@@ -13335,11 +13554,48 @@ def run_water_isotopes_metal(
     ], dim=0).contiguous()
     lib.water_isotopes_col(
         q18_io, qd_io, sfc_io,
-        q_v.contiguous(), temp_c.contiguous(), rho_d.contiguous(), dz_c.contiguous(),
-        sfc_in, qv_old_b,
+        q_n.contiguous(), temp_c.contiguous(), rho_d.contiguous(), dz_c.contiguous(),
+        sfc_in, qn_old_b,
         [nz, nc, flags, 0],
         [float(dt), float(kappa_drop_18o), float(kappa_drop_hdo), float(C.T_ICE_ALL)],
         mix_m.contiguous() if mix_m is not None else z0,
+        threads=nc,
+    )
+    return q18_io, qd_io, sfc_io[0], sfc_io[1], sfc_io[2], sfc_io[3], sfc_io[4], sfc_io[5]
+
+
+def run_water_isotopes_conv_metal(
+    lib: Any,
+    q_n_18o: torch.Tensor,
+    q_n_hdo: torch.Tensor,
+    d18o_precip: torch.Tensor,
+    dd_precip: torch.Tensor,
+    d18o_snow: torch.Tensor,
+    dd_snow: torch.Tensor,
+    snow_iso_weight: torch.Tensor,
+    q_n: torch.Tensor,
+    rho_d: torch.Tensor,
+    dz_c: torch.Tensor,
+    rain_cell: torch.Tensor,
+    snow_cell: torch.Tensor,
+    water_flux: torch.Tensor,
+    dt: float,
+) -> tuple[torch.Tensor, ...]:
+    from aoba.water_isotopes import (
+        KAPPA_DROP_18O, KAPPA_DROP_HDO, MAX_PLUME_SUBSTEPS, MELT_HALF_WIDTH_K, Z_SUBCLOUD_M,
+    )
+
+    nz, nc = q_n.shape
+    q18_io, qd_io = q_n_18o.contiguous().clone(), q_n_hdo.contiguous().clone()
+    sfc_io = torch.stack(
+        [d18o_precip, dd_precip, torch.zeros_like(d18o_precip), d18o_snow, dd_snow, snow_iso_weight], dim=0
+    ).contiguous()
+    lib.water_isotopes_conv_col(
+        q18_io, qd_io, sfc_io, q_n.contiguous(), rho_d.contiguous(), dz_c.contiguous(),
+        torch.stack([rain_cell, snow_cell], dim=0).contiguous(), water_flux.contiguous(),
+        [nz, nc, MAX_PLUME_SUBSTEPS, 0],
+        [float(dt), float(KAPPA_DROP_18O), float(KAPPA_DROP_HDO), float(C.T_ICE_ALL)],
+        [float(C.R_V), float(C.E_TRIPLE), float(MELT_HALF_WIDTH_K), float(Z_SUBCLOUD_M)],
         threads=nc,
     )
     return q18_io, qd_io, sfc_io[0], sfc_io[1], sfc_io[2], sfc_io[3], sfc_io[4], sfc_io[5]

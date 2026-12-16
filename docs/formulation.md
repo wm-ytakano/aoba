@@ -2373,7 +2373,7 @@ $$
 
 ### 10.7 Prognostic 3D Stable Water Isotopes ($\mathrm{H}_2^{18}\mathrm{O}$, $\mathrm{HDO}$, `src/aoba/water_isotopes.py`)
 
-When `enable_water_isotopes = true`, VSMOW-normalized 3D heavy vapor fields $(q_v^{18}, q_v^{\mathrm{D}})$ are advected by SCVT FCT (ratio consistency and conservation are described at the end of this section), diagnosing per-mil delta notation $\delta_x$ [‰] and deuterium excess $d$. Liquid–vapor equilibrium fractionation follows Majoube (1971); ice–vapor equilibrium fractionation (Majoube, 1971; Merlivat & Nief, 1967) is combined with Jouzel & Merlivat (1984) supersaturation ($S_i$) kinetic fractionation (diffusivity ratios $(D/D')_{18}=1.0285$, $(D/D')_{\mathrm{D}}=1.0251$) and blended linearly over $253.15\text{–}273.15\ \mathrm{K}$:
+When `enable_water_isotopes = true`, the VSMOW-normalized heavy isotopologues $(q_n^{18}, q_n^{\mathrm{D}})$ of non-precipitating water $q_n = q_v + q_c + q_i$ are advected by SCVT FCT (ratio consistency and conservation are described at the end of this section), diagnosing per-mil delta notation $\delta_x$ [‰] and deuterium excess $d$. Liquid–vapor equilibrium fractionation follows Majoube (1971); ice–vapor equilibrium fractionation (Majoube, 1971; Merlivat & Nief, 1967) is combined with Jouzel & Merlivat (1984) supersaturation ($S_i$) kinetic fractionation (diffusivity ratios $(D/D')_{18}=1.0285$, $(D/D')_{\mathrm{D}}=1.0251$) and blended linearly over $253.15\text{–}273.15\ \mathrm{K}$:
 
 $$
 \begin{aligned}
@@ -2390,20 +2390,54 @@ R_{\mathrm{evap,ocn},x} &= \frac{\alpha_{\ell,\mathrm{sfc},x}^{-1} - h_s R_{0,x}
 \end{aligned} \tag{10.10}
 $$
 
-Ocean evaporation applies Craig & Gordon (1965) and Merlivat & Jouzel (1979) wind-speed-dependent kinetic fractionation switching from the smooth regime ($k_{18}=0.0060$ for $U_{10} < 7\ \mathrm{m\ s^{-1}}$) to the rough regime ($k_{18}=\operatorname{clamp}(0.000285\,U_{10}+0.00082, 0.0028, 0.012)$ for $U_{10} \ge 7\ \mathrm{m\ s^{-1}}$) with $k_{\mathrm{D}} = 0.88\,k_{18}$. The humidity $h_s$ is relative to saturation over seawater at the sea-surface temperature $T_{\mathrm{ocn}}$, i.e. the ratio that drives the bulk evaporation $E \propto q_{\mathrm{sat}}(T_{\mathrm{ocn}})(1 - h_s)$ (`ocean_surface_humidity`); the relative humidity of the near-surface air is used only for bare soil and falling rain. Terrestrial evapotranspiration partitions into non-fractionating transpiration ($1 - f_{\mathrm{bare}}$) and Craig–Gordon fractionating bare-soil evaporation ($f_{\mathrm{bare}} = \exp(-0.5\,\mathrm{LAI})$, $k_{18,\mathrm{soil}} = 0.0120$). The column update is in conservative flux form. The vapor change across the physics is decomposed into surface evaporation $E$, net inter-layer vapor fluxes $F$ and net condensation $C$ (distributed over the troposphere, $z < 14\ \mathrm{km}$, with weights $w_k$, $\sum_k w_k = 1$); each water flux carries the upwind ratio $R_{\mathrm{up}}$, and the resulting diagonally dominant tridiagonal system is solved implicitly without ratio clamps. Snowfall $\delta^{18}\mathrm{O}_{\mathrm{snow}}, \delta\mathrm{D}_{\mathrm{snow}}$ is accumulated mass-weighted up to $\mathrm{SWE}_{\max} = 1000\ \mathrm{kg\ m^{-2}}$:
+Ocean evaporation applies Craig & Gordon (1965) and Merlivat & Jouzel (1979) wind-speed-dependent kinetic fractionation switching from the smooth regime ($k_{18}=0.0060$ for $U_{10} < 7\ \mathrm{m\ s^{-1}}$) to the rough regime ($k_{18}=\operatorname{clamp}(0.000285\,U_{10}+0.00082, 0.0028, 0.012)$ for $U_{10} \ge 7\ \mathrm{m\ s^{-1}}$) with $k_{\mathrm{D}} = 0.88\,k_{18}$. The humidity $h_s$ is relative to saturation over seawater at the sea-surface temperature $T_{\mathrm{ocn}}$, i.e. the ratio that drives the bulk evaporation $E \propto q_{\mathrm{sat}}(T_{\mathrm{ocn}})(1 - h_s)$ (`ocean_surface_humidity`); the relative humidity of the near-surface air is used only for bare soil and falling rain. Terrestrial evapotranspiration partitions into non-fractionating transpiration ($1 - f_{\mathrm{bare}}$) and Craig–Gordon fractionating bare-soil evaporation ($f_{\mathrm{bare}} = \exp(-0.5\,\mathrm{LAI})$, $k_{18,\mathrm{soil}} = 0.0120$). The column update is in conservative flux form. The change of water $q \equiv q_n$ across the physics is decomposed into surface evaporation $E$, net inter-layer fluxes $F$ and net condensation $C$ (distributed over the troposphere, $z < 14\ \mathrm{km}$, with weights $w_k$, $\sum_k w_k = 1$); each water flux carries the upwind ratio $R_{\mathrm{up}}$, and the resulting diagonally dominant tridiagonal system is solved implicitly without ratio clamps. Snowfall $\delta^{18}\mathrm{O}_{\mathrm{snow}}, \delta\mathrm{D}_{\mathrm{snow}}$ is accumulated mass-weighted up to $\mathrm{SWE}_{\max} = 1000\ \mathrm{kg\ m^{-2}}$:
 
 $$
 \begin{aligned}
-C &= E\Delta t - \sum_k \Delta m_k, \qquad C_k = w_k C, \qquad \Delta m_k = (q_{v,k}^{n+1} - q_{v,k}^{\ast})\,\rho_{d,k}\Delta z_k, \\
+C &= E\Delta t - \sum_k \Delta m_k, \qquad C_k = w_k C, \qquad \Delta m_k = (q_{k}^{n+1} - q_{k}^{\ast})\,\rho_{d,k}\Delta z_k, \\
 F_{k-1/2} &= F_{k+1/2} + \Delta m_k + C_k, \qquad F_{\mathrm{top}} = 0, \\
 m_k^{n+1}R_k^{n+1} &= m_k^{\ast}R_k^{\ast} + F_{k-1/2}R_{\mathrm{up}} - F_{k+1/2}R_{\mathrm{up}} - \alpha_{\mathrm{eff},k}\,C_k^{+}R_k^{n+1} + C_k^{-}R_{\mathrm{cond}} + \delta_{k0}\,E\Delta t\,R_{\mathrm{evap}}^{n+1} \\
-&\quad + X_{k-1/2}\,(R_{k-1} - R_k)^{n+1} - X_{k+1/2}\,(R_k - R_{k+1})^{n+1}, \qquad X_{k+1/2} = \frac{\Delta t\,\rho_d K_h}{\Delta z}\,\min(q_{v,k},\ q_{v,k+1})
+&\quad + X_{k-1/2}\,(R_{k-1} - R_k)^{n+1} - X_{k+1/2}\,(R_k - R_{k+1})^{n+1}, \qquad X_{k+1/2} = \frac{\Delta t\,\rho_d K_h}{\Delta z}\,\min(q_{k},\ q_{k+1})
 \end{aligned} \tag{10.11}
 $$
 
-$X$ is the two-way turbulent exchange. MYNN mixes vapor with the flux $c\,(q_{v,k} - q_{v,k+1})$, $c = \Delta t\,\rho_d K_h/\Delta z$; the matching isotope flux $c\,(q_{v,k}R_k - q_{v,k+1}R_{k+1})$ is exactly that net flux (already part of $F$) carrying the upwind ratio plus $c\min(q_{v,k}, q_{v,k+1})(R_k - R_{k+1})$. It moves no net water, uses the $K_h$ and vapor returned by the host MYNN step (`turbulent_exchange_mass`), and does not affect the meteorology. Convective up- and downdrafts still carry isotopes only through the net flux $F$.
+$X$ is the two-way turbulent exchange. MYNN mixes water with the flux $c\,(q_{k} - q_{k+1})$, $c = \Delta t\,\rho_d K_h/\Delta z$; the matching isotope flux $c\,(q_{k}R_k - q_{k+1}R_{k+1})$ is exactly that net flux (already part of $F$) carrying the upwind ratio plus $c\min(q_{k}, q_{k+1})(R_k - R_{k+1})$. It moves no net water, uses the $K_h$ and water returned by the host MYNN step (`turbulent_exchange_mass`), and does not affect the meteorology.
 
-Liquid rain falling through unsaturated sub-cloud air undergoes Stewart (1975) / Risi et al. (2008) partial re-evaporation ($f_{\mathrm{drop}} = 1 - f_{\mathrm{reevap}}$, $\kappa_x = (D/D')_x^{0.58}$, $P_{\mathrm{ref}} = 1.5\times 10^{-4}\ \mathrm{kg\ m^{-2}\ s^{-1}}$), diffusive isotopic equilibration $f_{\mathrm{eq}}$ toward vapor equilibrium $\alpha_{\ell,0,x} R_{\mathrm{sub},x}$; the isotopes gained by the drops are removed exactly from sub-cloud vapor ($z < 1.5\ \mathrm{km}$, vapor mass $M_{\mathrm{sub}}$):
+**Where the CRM closure runs** (the trained OSSP student on all columns, i.e. the minimal configurations), $q^{n+1}$ in (10.11) is the water right after the host's turbulent mixing and $C \approx 0$: (10.11) then only evaporates and mixes. Convection, condensation and rain follow the water fluxes the closure itself computed in that step (`WATER_FLUX_PLANES`, exported without changing any host field), in terms of anomalies $X = R - 1$ and $A_k = W_k X_k$, $W_k = q_k\rho_{d,k}\Delta z_k$. The updraft mass $M_{k+1/2}$ takes a share $\omega$ from the updraft below and entrains the rest from layer $k$; the same mass sinks in the environment:
+
+$$
+\begin{aligned}
+A_k &\mathrel{+}= M_{k-1/2}\,(\hat a_{k-1/2} - q_k X_k) - M_{k+1/2}\,(\tilde a_{k+1/2} - q_{k+1} X_{k+1}), \\
+\tilde a_{k+1/2} &= \omega_{k+1/2}\,\hat a_{k-1/2} + (1-\omega_{k+1/2})\,q_k X_k, \qquad \hat a_{k+1/2} = \tilde a_{k+1/2} - o_{k+1/2}\,X^{\mathrm{p}}_{k+1/2}
+\end{aligned} \tag{10.14}
+$$
+
+$$
+X^{\mathrm{u}} = \frac{\tilde a - (\alpha-1)\,c^{\mathrm{u}}}{\tilde q + (\alpha-1)\,c^{\mathrm{u}}}, \qquad X^{\mathrm{p}} = \alpha(1+X^{\mathrm{u}}) - 1 \tag{10.15}
+$$
+
+$$
+X_{v,k} = \frac{A_k - (\alpha_k-1)\,W_{c,k}}{W_{v,k} + \alpha_k W_{c,k}}, \qquad X_{c,k} = \alpha_k(1+X_{v,k}) - 1 \tag{10.16}
+$$
+
+$\tilde q$, $c^{\mathrm{u}}$ and $o$ are the total water, condensate and fallout of the updraft [kg kg⁻¹]; its condensate is in closed-system equilibrium at the updraft temperature. (10.14) is explicit and is split into enough sub-steps (at most 16) that no layer loses more than 90% of its water per sub-step. In (10.16) the layer condensate $W_c$ of the host forms in equilibrium with the remaining vapor $W_v$. The precipitation $p$ released by each layer has the mass-weighted ratio of its own condensate and of the updraft fallout, and falls through the layers below, where the host evaporates $e$ of it into vapor $W_v$ of humidity $h$:
+
+$$
+\begin{aligned}
+p' &= p - e, \qquad f = p'/p, \qquad a = \phi\big[(1-f_{\mathrm{eq}})\,\gamma\,(1-f^{\beta}) + f_{\mathrm{eq}}\,\alpha_\ell\big], \qquad b = \phi\,(1-f_{\mathrm{eq}})\,f^{\beta} + (1-\phi), \\
+R_v' &= \frac{W_v R_v + (p - p' b)\,R_p}{W_v + e + p' a}\,, \qquad R_p' = a R_v' + b R_p
+\end{aligned} \tag{10.17}
+$$
+
+$\gamma$ and $\beta$ are those of (10.12) with the local $h$ and $T$, and $\phi$ is the liquid share, rising from 0 to 1 over $T_{\mathrm{frz}} \pm 2\ \mathrm{K}$; ice sublimates without fractionation. $f_{\mathrm{eq}}$ spreads the sub-cloud equilibration of (10.12) over depth, $1 - (1 - f_{\mathrm{eq,tot}})^{\Delta z_k/1.5\,\mathrm{km}}$. No height weight, re-evaporation fraction or tuning coefficient enters. The column then satisfies, to round-off,
+
+$$
+\sum_k \rho_{d,k}\Delta z_k\,\big(q_k^{x,n+1} - q_k^{x,\ast}\big) = R_{\mathrm{evap}}E\Delta t - R_{\mathrm{precip}}P\Delta t - S_p^{x} \tag{10.18}
+$$
+
+where $S_p^{x}$ is the storage change of precipitation still suspended at the end of the step, whose isotopes are not prognostic.
+
+**Elsewhere** (warm-up steps and other CRM modes) the prescribed weights $w_k$ above and the following empirical rain re-evaporation are used. Liquid rain falling through unsaturated sub-cloud air undergoes Stewart (1975) / Risi et al. (2008) partial re-evaporation ($f_{\mathrm{drop}} = 1 - f_{\mathrm{reevap}}$, $\kappa_x = (D/D')_x^{0.58}$, $P_{\mathrm{ref}} = 1.5\times 10^{-4}\ \mathrm{kg\ m^{-2}\ s^{-1}}$), diffusive isotopic equilibration $f_{\mathrm{eq}}$ toward vapor equilibrium $\alpha_{\ell,0,x} R_{\mathrm{sub},x}$; the isotopes gained by the drops are removed exactly from sub-cloud vapor ($z < 1.5\ \mathrm{km}$, vapor mass $M_{\mathrm{sub}}$):
 
 $$
 \begin{aligned}
@@ -2420,13 +2454,15 @@ R_{\mathrm{sub},x}^{\mathrm{new}} &= R_{\mathrm{sub},x} + \frac{P_{\mathrm{rain}
 \end{aligned} \tag{10.12}
 $$
 
-The column vapor isotope inventory $I = \sum_k m_k R_k$ therefore satisfies, to round-off, the budget below. $S$ is the storage change of cloud condensate, whose isotopes are not prognostic and whose ratio is approximated by $R_{\mathrm{cond}}$:
+The column isotope inventory $I = \sum_k m_k R_k$ then satisfies, to round-off, the budget below. $S$ is the storage change of suspended precipitation, whose isotopes are not prognostic and whose ratio is approximated by $R_{\mathrm{cond}}$:
 
 $$
 I^{n+1} - I^{\ast} = R_{\mathrm{evap}}E\Delta t - R_{\mathrm{precip}}P\Delta t - R_{\mathrm{cond}}S, \qquad S = (E - P)\Delta t - \sum_k \Delta m_k \tag{10.13}
 $$
 
-During transport the prognostic $q_v = q_n - q_c - q_i$ is a residual, so a companion vapor tracer $q_v^{\ast}$ is carried with the same FCT and eddy mixing as the isotopes and provides both $R^{\ast} = q_v^{x}/q_v^{\ast}$ and the initial state of the column update. Spurious ratio extrema produced by the FCT limiters next to sharp humidity contrasts are limited to the pre-transport range over the cell, its neighbors and the adjacent layers, and the excess is returned to the same column conservatively (CAAS; Bradley et al., 2019). If a column lacks that capacity its ratios are scaled as a whole, and rain likewise removes isotopes from sub-cloud layers in proportion to their ratios, so ratios stay positive. See `limit_tracer_ratio_caas` and `mix_scalars_like_qn` (`src/aoba/scvt_dynamics.py`); closure is verified by `tests/test_water_isotope_budget.py`. Seawater is fixed at $R = 1$, and soil water is approximated by 0.85 times the latest precipitation $\delta$.
+Isotopes are carried for vapor and cloud together. Transporting vapor alone and giving cloud the equilibrium value of whatever vapor it meets is not conservative: cloud advected between cells is relabelled every step, which in cold cloudy layers multiplies the ratio by a fractionation factor again and again. A companion $q_n^{\ast}$ is carried with the same FCT and eddy mixing as the isotopes and provides both $R^{\ast} = q_n^{x}/q_n^{\ast}$ and the initial state of the column update. Ocean and soil evaporation see $R$ of the lowest layer's total water, which differs from that of vapor only in fog. Spurious ratio extrema produced by the FCT limiters next to sharp humidity contrasts are limited to the pre-transport range over the cell, its neighbors and the adjacent layers, and the excess is returned to the same column conservatively (CAAS; Bradley et al., 2019). If a column lacks that capacity its ratios are scaled as a whole, and rain likewise removes isotopes from sub-cloud layers in proportion to their ratios, so ratios stay positive. See `limit_tracer_ratio_caas` and `mix_scalars_like_qn` (`src/aoba/scvt_dynamics.py`); closure is verified by `tests/test_water_isotope_budget.py`. Seawater is fixed at $R = 1$, and soil water is approximated by 0.85 times the latest precipitation $\delta$.
+
+For comparison with observed precipitation, `monthly.zarr` holds precipitation-weighted means $\overline{\delta} = \sum P\delta / \sum P$ summed over every step (`d18o_precip_pw_permil`, `dd_precip_pw_permil`, `dexcess_precip_pw_permil`; NaN where no precipitation fell) and their weight `precip_iso_mm_day`. Combine months with `precip_iso_mm_day` times the month length as the weight. The older `d18o_precip_permil` is an unweighted mean of samples and should not be compared with observations.
 
 ---
 

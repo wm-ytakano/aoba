@@ -437,7 +437,7 @@ def build_fig07_biogeochem_planetary() -> str:
             "Volcanic SO2->H2SO4 (Bateman) & 11-yr Schwabe Solar Cycle",
         ], "Sec. 10", "#b45309"),
         _card(440, 78, 396, 148, "#e0f2fe", "#0284c7", "2. Stable Water Isotopes (H2^18O, HDO) & Ice Cores", [
-            "enable_water_isotopes: 3D VSMOW-normalized q_v_18o, q_v_hdo",
+            "enable_water_isotopes: 3D VSMOW-normalized q_n_18o, q_n_hdo",
             "Ocean evaporation: Craig-Gordon (1965) kinetic fractionation",
             "Condensation: Majoube (1971) & Merlivat-Nief (1967) equilibrium",
             "Ice supersaturation: Jouzel-Merlivat (1984) -> realistic d-excess",

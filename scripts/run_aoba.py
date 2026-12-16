@@ -79,6 +79,7 @@ from aoba.scvt_ac_grid import (
 from aoba.scvt_mesh import reconstruct_cell_winds
 from aoba.surface import SURF_LAND, SURF_OCEAN, compute_surface_albedos
 from aoba.thermodynamics import diagnose_pressure_temperature
+from aoba.water_isotopes import precip_isotope_step_terms, precip_weighted_isotope_means
 
 
 def _move_obj_tensors(obj, target_device: torch.device):
@@ -1871,10 +1872,15 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
         from aoba.water_isotopes import init_water_isotope_state
 
         if getattr(model, "water_isotopes", None) is None:
-            model.water_isotopes = init_water_isotope_state(model.atmos.q_v)
+            model.water_isotopes = init_water_isotope_state(model.atmos.q_n)
         z_oc_w = z_old_c_h if needs_atm_remap else ck_atmos.z_c.cpu()
         z_nc_w = model.atmos.z_c.cpu()
-        for k, v in ckpt["water_isotopes"].items():
+        ck_iso = dict(ckpt["water_isotopes"])
+        for _tag in ("18o", "hdo"):  # older checkpoints hold vapor only: give their cloud the ratio of its vapor
+            if f"q_v_{_tag}" in ck_iso:
+                _f_tot = ck_atmos.q_n.cpu() / torch.clamp(ck_atmos.q_v.cpu(), min=1.0e-12)
+                ck_iso[f"q_n_{_tag}"] = ck_iso.pop(f"q_v_{_tag}").cpu() * _f_tot
+        for k, v in ck_iso.items():
             if not hasattr(model.water_isotopes, k):
                 continue
             if not isinstance(v, torch.Tensor):
@@ -2550,10 +2556,19 @@ def _build_monthly_mean_xarray(
         "o3_sfc_ppbv": "ppbv", "o3_tropo_du": "DU", "o3_drydep": "kg m-2 s-1",
         "co2_sfc_ppmv": "ppmv",
         "d18o_precip_permil": "permil", "d18o_snow_permil": "permil",
+        "precip_iso_mm_day": "mm day-1", "d18o_precip_pw_permil": "permil",
+        "dd_precip_pw_permil": "permil", "dexcess_precip_pw_permil": "permil",
         "f_wetland": "1", "f_lake": "1", "h_lake": "m", "weath_alk_flux": "mol m-2 s-1",
         "t_sfc_sub_std": "K", "lai_sub_std": "m2 m-2", "lai_sub_max": "m2 m-2",
         "flash_tot_rate": "fl m-2 s-1", "flash_cg_rate": "fl m-2 s-1",
         "sprite_rate": "sprites m-2 s-1", "elves_rate": "elves m-2 s-1", "nlc_frac": "1",
+    }
+    long_names = {
+        "d18o_precip_permil": "Precipitation d18O, unweighted mean of samples (not comparable with rain-gauge data)",
+        "precip_iso_mm_day": "Total precipitation averaged over every step (weight of the *_pw_permil fields)",
+        "d18o_precip_pw_permil": "Precipitation-weighted mean d18O of precipitation (VSMOW); NaN where dry",
+        "dd_precip_pw_permil": "Precipitation-weighted mean dD of precipitation (VSMOW); NaN where dry",
+        "dexcess_precip_pw_permil": "Deuterium excess dD - 8 d18O of the precipitation-weighted means; NaN where dry",
     }
     units_2d_ocn = {
         "ocn_eta": "m",
@@ -2601,7 +2616,10 @@ def _build_monthly_mean_xarray(
         for name, unit in units_2d.items():
             if name in sums:
                 arr = (sums[name] * inv).detach().cpu().numpy()[None, :]
-                data_vars[name] = (("time", "n_cell"), arr, {"units": unit})
+                attrs_v = {"units": unit}
+                if name in long_names:
+                    attrs_v["long_name"] = long_names[name]
+                data_vars[name] = (("time", "n_cell"), arr, attrs_v)
         if model.ozone is not None and "o3_tco_du" in sums:
             data_vars["o3_tco_du"] = (("time", "n_cell"), (sums["o3_tco_du"] * inv).detach().cpu().numpy()[None, :], {"units": "DU"})
         if model.ogcm is not None:
@@ -4178,6 +4196,10 @@ def main() -> None:
                 _esm_step["meso_nlc"] = model.meso_nox.nlc_frac
             if model.ozone is not None:
                 _esm_step["oz_dep"] = model.ozone.o3_drydep_kgm2s
+            if getattr(model, "water_isotopes", None) is not None and "rain" in model.rad_cache:
+                _esm_step.update(
+                    precip_isotope_step_terms(model.water_isotopes, model.rad_cache["rain"] + model.rad_cache["snow"])
+                )
             if _esm_step:
                 if mon_esm_cnt == 0:
                     mon_esm_sums = {k: v.detach().clone() for k, v in _esm_step.items()}
@@ -4803,6 +4825,10 @@ def main() -> None:
                         for _src_k, _dst_k in _esm_map:
                             if _src_k in mon_esm_sums:
                                 m_sums[_dst_k] = _esm_cm(mon_esm_sums[_src_k]).detach().to(m_sums_dev)
+                        if "iso_p" in mon_esm_sums:
+                            # Already means; the writer divides every sum by m_cnt
+                            for _dst_k, _v in precip_weighted_isotope_means(mon_esm_sums, mon_esm_cnt).items():
+                                m_sums[_dst_k] = (_v * float(m_cnt)).detach().to(m_sums_dev)
                     _append_filtered(
                         _build_monthly_mean_xarray(
                             model,

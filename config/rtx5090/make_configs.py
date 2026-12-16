@@ -23,6 +23,7 @@ CORE_MONTHLY = (
     "lw_dn_sfc,sw1_dir_sfc,sw1_dif_sfc,sw2_dir_sfc,sw2_dif_sfc,tau_x_sfc,tau_y_sfc,"
     "t_canopy,t_ocean_ml,m_seaice,siconc,sithick,swe_land,w_root,runoff_total,"
     "aod_ss,aod_so4,aod_bc,aod_oc,dust_col_kgm2,"
+    "precip_iso_mm_day,d18o_precip_pw_permil,dd_precip_pw_permil,dexcess_precip_pw_permil,"
     "lai,gpp,npp_land,nbp_land,c_veg,c_soil,fire_c_flux,h_canopy,f_evg,f_c4,koppen_code,koppen_major,"
     "ocn_eta,ocn_sss,ocn_h_bl,ocn_fgco2,ocn_intpp,ocn_chl_sfc,"
     "temp,u_zonal,v_merid,q_v,ocn_temp,ocn_sal"
