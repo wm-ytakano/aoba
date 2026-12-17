@@ -139,8 +139,19 @@ def test_gui_server_endpoints() -> None:
         assert 'id="rng-glevel" min="0" max="15"' in html and 'id="inp-grid-glevel" min="0" max="15"' in html
         assert 'id="inp-quick-ocean-stride"' in html and 'id="inp-quick-ocean-bgc-stride"' in html
         assert 'id="sel-quick-sp-mode"' in html and 'applyGCRMPreset' in html
+        assert 'applyResolutionPreset' in html and 'ag6_og7_ossp' in html and 'ag5_og5_ossp' in html
+        assert 'ag4_og7_spinup' in html and 'edu_light' in html
+        assert 'setBgcEnabled' in html and 'applyScenarioPreset' in html and 'esm_ssp245' in html
+        assert 'data-emis-driven="1"' in html
+        import re as _re
+        for btn_tag in _re.findall(r"<button\b[^>]*>", html):
+            assert "linear-gradient" not in btn_tag, f"Flashy gradient button found: {btn_tag}"
         assert 'id="sel-quick-crm-sfc-share"' in html and 'id="sel-quick-crm-sfc-count"' in html
-        assert 'id="full-preset-select"' in html and 'id="tab1-mode-seg"' in html and 'id="tab2-mode-seg"' in html
+        assert 'id="global-template-bar"' not in html and 'id="full-preset-select"' not in html
+        assert 'id="tab1-mode-seg"' in html and 'id="tab2-mode-seg"' not in html
+        assert 'id="exec-boundary-detail"' in html and 'id="bgc-toggle-box"' in html
+        assert html.count('data-bgc-state="on"') == 1 and html.count('data-bgc-state="off"') == 1
+        assert "本番" not in html and "AG6 OG7 OSSP (標準)" in html
         assert 'value="ogcm_only"' in html and "applyStandaloneOGCMPreset" in html
 
         co2_cat = json.loads(urllib.request.urlopen(f"{base}/api/co2_catalog").read().decode("utf-8"))
@@ -375,6 +386,12 @@ def test_co2_forcing_modes_and_calendar() -> None:
     model = init_aoba_model(cfg, device="cpu")
     assert abs(model.current_co2_ppmv() - s_ssp.evaluate(2050.0)) < 0.1
 
+    from aoba.prognostic_co2 import load_co2_emissions_csv
+    for b_key, exp_range in (("esm_hist", (5.0, 12.0)), ("esm_ssp245", (2.0, 13.0)), ("esm_ssp585", (30.0, 38.0))):
+        ser_b = load_co2_emissions_csv(f"bundled:{b_key}")
+        yr_probe = 2000.0 if b_key == "esm_hist" else 2085.0
+        assert exp_range[0] <= ser_b.evaluate(yr_probe) <= exp_range[1]
+
     # 4. Custom CSV mode
     with tempfile.TemporaryDirectory() as tmpdir:
         cpath = Path(tmpdir) / "custom_co2.csv"
@@ -585,7 +602,7 @@ def test_textbook_docs_param_coverage_and_studio_math() -> None:
         st = json.loads(urllib.request.urlopen(f"{base}/api/state").read().decode("utf-8"))
         assert set(st["param_docs"].keys()) == all_keys
         html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
-        for opt in ("ckd_hd", "rrtmgp", "six_class_2m", "explicit_bulk", "prognostic", "trappist1e", "snowball_earth", "ogcm_only"):
+        for opt in ("ckd_hd", "rrtmgp", "six_class_2m", "explicit_bulk", "prognostic", "trappist1e", "snowball_earth", "ogcm_only", "cmip7_background", "constant_1850"):
             assert f'value="{opt}"' in html, f"Missing Studio dropdown option: {opt}"
         svg_resp = urllib.request.urlopen(f"{base}/docs/assets/{svg_files[0].name}").read().decode("utf-8")
         assert "<svg" in svg_resp
@@ -615,6 +632,108 @@ for (const p of ["docs/formulation.md", "docs/formulation_ja.md"]) {
         assert proc.returncode == 0, f"Studio JS LaTeX render failed: {proc.stderr}"
 
 
+def test_cmip7_picontrol_boundary_conditions_and_calendar_rebase() -> None:
+    """Verify CMIP7 piControl 1850 boundary modes (anthro_aerosols, volcanic SAOD, LULCC, calendar bounds & rebase)."""
+    import numpy as np
+    import torch
+    import xarray as xr
+    import zarr
+
+    from aoba.anthro_aerosols import (
+        SO2_TO_SO4_MASS_FACTOR,
+        TG_YR_TO_KG_S,
+        eval_anthro_aerosol_fluxes,
+        eval_anthro_ndep_flux,
+        init_anthro_aerosol_inventory,
+    )
+    from aoba.calendar import AobaCalendar
+    from aoba.io_zarr import save_zarr
+    from aoba.lulcc_forcing import eval_lulcc_fields, init_lulcc_inventory
+    from aoba.scvt_mesh import build_scvt_mesh
+    from aoba.volcanic_solar import (
+        CMIP7_BG_SAOD_550,
+        ensure_cmip7_background_volcanic_state,
+        init_volcanic_solar_state,
+        step_volcanic_aerosols,
+    )
+    from run_aoba import _compute_calendar_bounds, _rebase_calendar_start_date_on_resume
+
+    mesh = build_scvt_mesh(2, use_earth2014=False, device=torch.device("cpu"))
+    area = mesh.area_cell.double()
+
+    # 1. Anthropogenic aerosols "constant_1850"
+    inv_ant = init_anthro_aerosol_inventory(mesh, scenario="constant_1850", device=torch.device("cpu"))
+    for yr in (1850.0, 1868.5, 2025.0):
+        s4, bc, oc = eval_anthro_aerosol_fluxes(inv_ant, yr, torch.device("cpu"))
+        nd = eval_anthro_ndep_flux(inv_ant, yr, torch.device("cpu"))
+        so2_tg = float((s4.double() * area).sum().item()) / (TG_YR_TO_KG_S * SO2_TO_SO4_MASS_FACTOR)
+        bc_tg = float((bc.double() * area).sum().item()) / TG_YR_TO_KG_S
+        oc_tg = float((oc.double() * area).sum().item()) / TG_YR_TO_KG_S
+        assert abs(so2_tg - 2.20) < 0.05, f"Unexpected 1850 SO2={so2_tg}"
+        assert abs(bc_tg - 1.02) < 0.03, f"Unexpected 1850 BC={bc_tg}"
+        assert abs(oc_tg - 4.22) < 0.10, f"Unexpected 1850 OC={oc_tg}"
+        assert float((nd.double() * area).sum().item()) > 0.0
+
+    # 2. Volcanic steady background SAOD_550 = 0.0135
+    vs = init_volcanic_solar_state(mesh.n_cells, torch.device("cpu"))
+    ensure_cmip7_background_volcanic_state(vs)
+    assert abs(vs.aod_volc_mean - CMIP7_BG_SAOD_550) < 1.0e-7
+    for step_i in range(6):
+        step_volcanic_aerosols(
+            vs, mesh, sim_time_days=step_i * 5.0, dt=432000.0, volcanic_mode="cmip7_background"
+        )
+        assert abs(vs.aod_volc_mean - CMIP7_BG_SAOD_550) < 1.0e-5, f"Background SAOD drifted to {vs.aod_volc_mean}"
+
+    # 3. LULCC "constant_1850"
+    from aoba.surface import SURF_LAND
+    mesh_land = build_scvt_mesh(2, use_earth2014=False, device=torch.device("cpu"))
+    mesh_land.surf_type.fill_(SURF_LAND)
+    inv_lu = init_lulcc_inventory(mesh_land, scenario="constant_1850", device=torch.device("cpu"))
+    fc, fp, fi, _ = eval_lulcc_fields(inv_lu, 1868.5, torch.device("cpu"))
+    crop_mkm2 = float((fc.double() * area).sum().item()) * 1.0e-12
+    past_mkm2 = float((fp.double() * area).sum().item()) * 1.0e-12
+    assert 5.4 < crop_mkm2 < 6.0 and 10.8 < past_mkm2 < 11.8
+
+    # 4. Exact calendar-month bounds + seasonal-phase-preserving start_date rebase + Zarr time shift
+    cal_pi = AobaCalendar(start_date="1850-01-01", calendar_type="gregorian")
+    cal_old = AobaCalendar(start_date="2000-03-20", calendar_type="gregorian")
+    bounds_1850 = _compute_calendar_bounds(cal_pi, 1850, 43800, 12, 720.0, 365.0)
+    assert bounds_1850 == [d * 120 for d in (0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365)]
+
+    t_2018_jul1 = float(cal_old.days_until("2018-07-01")) * 86400.0
+    m_cfg = AOBAConfig(glevel=1, nz=8, crm_nx=2, crm_ny=1, crm_sfc_tiles=0, ocean_glevel=0, ocean_nz=8, use_earth2014=False, start_date="1850-01-01", dt_host=720.0)
+    model = init_aoba_model(m_cfg, device="cpu")
+    model.sim_time_sec = t_2018_jul1
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_root = Path(tmpdir)
+        y19_dir = out_root / "year_0019"
+        ds_dummy = xr.Dataset(
+            {"x": ("time", np.array([6603.4, 6633.9, 6664.3], dtype=np.float32))},
+            coords={"time": ("time", np.array([6603.4, 6633.9, 6664.3], dtype=np.float64), {"units": "days since 2000-03-20 00:00:00", "calendar": "gregorian"})},
+        )
+        save_zarr(ds_dummy, y19_dir / "monthly.zarr", overwrite=True)
+
+        old_cfg = AOBAConfig(glevel=1, nz=8, crm_nx=2, crm_ny=1, crm_sfc_tiles=0, ocean_glevel=0, ocean_nz=8, use_earth2014=False, start_date="2000-03-20", dt_host=720.0)
+        delta_s, step_rb, m_idx_rb, clr_p = _rebase_calendar_start_date_on_resume(
+            model,
+            ckpt_obj={"cfg": old_cfg},
+            start_year=19,
+            out_root=out_root,
+            resumed_existing=True,
+            resume_step_in_yr=12360,
+            resume_m_idx=3,
+        )
+        assert model.calendar.date_at(model.sim_time_sec).iso_datetime == "1868-07-01 00:00:00"
+        assert step_rb == 182 * 120 and m_idx_rb == 6 and clr_p is True
+        t_seas_old, t_diur_old = cal_old.orbital_times_sec(t_2018_jul1, C.DAYS_PER_YEAR * C.SECONDS_PER_DAY)
+        t_seas_new, t_diur_new = model.calendar.orbital_times_sec(model.sim_time_sec, C.DAYS_PER_YEAR * C.SECONDS_PER_DAY)
+        assert abs(t_seas_new - t_seas_old) < C.SECONDS_PER_DAY and abs(t_diur_new - t_diur_old) < 1.0e-3
+        grp = zarr.open_group(y19_dir / "monthly.zarr", mode="r")
+        assert grp["time"].attrs["units"] == "days since 1850-01-01 00:00:00"
+        assert abs(float(grp["time"][-1]) - (6664.3 + delta_s / 86400.0)) < 1.0e-5
+
+
 def test_preset_physical_constants_invariants() -> None:
     """Ensure no preset TOML accidentally corrupts fundamental thermodynamic constants."""
     presets_dir = _REPO_ROOT / "config" / "presets"
@@ -629,12 +748,107 @@ def test_preset_physical_constants_invariants() -> None:
                 )
 
 
+def test_cmip7_monthly_accumulator_tsl_stride_and_psl_shuell() -> None:
+    """Verify two-sample CMIP7 accumulation works cleanly without 0-stride aliasing errors on `tsl`."""
+    import torch
+    from aoba.cmip7_diag import CMIP7MonthlyAccumulator
+
+    devs = ["cpu"]
+    if torch.backends.mps.is_available():
+        devs.append("mps")
+    for dev in devs:
+        m_cfg = AOBAConfig(
+            glevel=1,
+            nz=8,
+            crm_nx=2,
+            crm_ny=1,
+            crm_sfc_tiles=0,
+            ocean_glevel=0,
+            ocean_nz=8,
+            use_earth2014=False,
+            dt_host=720.0,
+        )
+        model = init_aoba_model(m_cfg, device=dev)
+        acc = CMIP7MonthlyAccumulator(acc_device=torch.device("cpu"))
+        acc.sample(model)
+        acc.sample(model)
+        assert acc.sample_count == 2
+        assert "tsl" in acc.counts and "tsl" in acc.sums
+        assert tuple(acc.counts["tsl"].shape) == (5, model.mesh.n_cells)
+        assert acc.counts["tsl"].is_contiguous()
+        assert torch.isfinite(acc.sums["tsl"]).all()
+
+
+def test_gui_initial_language_options_and_tab_labels() -> None:
+    """Verify `--lang {auto,en,ja}`, `/api/state` `default_lang`, browser locale detection, and Tab 4/5 labels."""
+    import re
+    import shutil
+    from aoba_config_gui import _normalize_default_lang
+
+    assert _normalize_default_lang(None) == "auto"
+    assert _normalize_default_lang("auto") == "auto"
+    assert _normalize_default_lang("en-GB") == "en"
+    assert _normalize_default_lang("ja-JP") == "ja"
+
+    for req_lang in ("auto", "en", "ja"):
+        srv = create_gui_server(default_toml_path(), host="127.0.0.1", port=0, default_lang=req_lang)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            st = json.loads(urllib.request.urlopen(f"{base}/api/state").read().decode("utf-8"))
+            assert st["default_lang"] == req_lang
+            if req_lang == "auto":
+                html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                assert "4. 全パラメタ" in html and "4. 全物理パラメタ" not in html
+                assert "5. 監視＆7地球プレビュー 🌍" in html and "5. Monitor & 7 Globes 🌍" in html
+                assert "5. Run, Monitor" not in html
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+
+    help_proc = subprocess.run(
+        [sys.executable, str(_REPO_ROOT / "scripts" / "aoba_config_gui.py"), "--help"],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--lang {auto,en,ja}" in help_proc.stdout
+
+    if shutil.which("node"):
+        gui_src = (_REPO_ROOT / "scripts" / "aoba_config_gui.py").read_text(encoding="utf-8")
+        m = re.search(r"(function normalizeExplicitLang[\s\S]*?function resolveInitialLang\([\s\S]*?\n\})", gui_src)
+        assert m is not None
+        js_test = m.group(1) + """
+const setNav = (nav) => Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true, writable: true });
+global.window = { location: { search: "" } };
+setNav({ languages: ["en-GB", "en"], language: "en-GB" });
+if (resolveInitialLang("auto") !== "en") process.exit(1);
+setNav({ languages: ["fr-FR"], language: "fr-FR" });
+if (resolveInitialLang("auto") !== "en") process.exit(2);
+setNav({ languages: ["ja-JP", "en-US"], language: "ja-JP" });
+if (resolveInitialLang("auto") !== "ja") process.exit(3);
+if (resolveInitialLang("en") !== "en") process.exit(4);
+global.window = { location: { search: "?lang=ja" } };
+if (resolveInitialLang("en") !== "ja") process.exit(5);
+global.window = { location: { search: "?lang=en" } };
+if (resolveInitialLang("ja") !== "en") process.exit(6);
+"""
+        proc = subprocess.run(["node", "-e", js_test], cwd=str(_REPO_ROOT), capture_output=True, text=True)
+        assert proc.returncode == 0, f"JS resolveInitialLang test failed (rc={proc.returncode}): {proc.stderr}"
+
+
 if __name__ == "__main__":
     test_toml_roundtrip_and_module_sync()
     test_preset_physical_constants_invariants()
+    test_cmip7_monthly_accumulator_tsl_stride_and_psl_shuell()
     test_snapshot_variable_filtering()
     test_gui_server_endpoints()
+    test_gui_initial_language_options_and_tab_labels()
     test_textbook_docs_param_coverage_and_studio_math()
+    test_cmip7_picontrol_boundary_conditions_and_calendar_rebase()
     test_co2_forcing_modes_and_calendar()
     test_ozone_forcing_modes_and_high_top()
     test_nonorographic_gwd_and_stratosphere_high_top()

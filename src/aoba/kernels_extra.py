@@ -7204,8 +7204,8 @@ kernel void surface_land_pre_newton_elem(
 
     float wet = clamp(wl0 / soil_por, 0.0f, 1.0f);
     float dry15 = pow(1.0f - wet, 1.5f);
-    float soil_v = 0.11f + 0.11f * dry15;
-    float soil_n = 0.22f + 0.18f * dry15;
+    float soil_v = 0.10f + 0.10f * dry15;
+    float soil_n = 0.20f + 0.16f * dry15;
     float ag_vd = (1.0f - a_sn) * soil_v + a_sn * sn_vd;
     float ag_vf = (1.0f - a_sn) * soil_v + a_sn * sn_vf;
     float ag_nd = (1.0f - a_sn) * soil_n + a_sn * sn_nd;
@@ -7525,7 +7525,7 @@ kernel void surface_land_post_newton_elem(
     float g_into_soil = sw_abs_in[i] + lw_down - lw_up_l - shf_l - lhf_l - l_f0 * (melt_tot + bare_melt_pot) - s_can;
     float swe_after = max(swe_mid - melt_tot * dt, 0.0f);
 
-    float x_calv = clamp(dt / (90.0f * 86400.0f), 0.0f, 10.0f);
+    float x_calv = clamp(dt / (60.0f * 86400.0f), 0.0f, 10.0f);
     float f_calv = (x_calv < 1.0e-3f) ? (x_calv * (1.0f - 0.5f * x_calv)) : (1.0f - exp(-x_calv));
     float glac_runoff = (is_ice && dyn_ice) ? 0.0f : ((max(swe_after - swe_glac, 0.0f) * f_calv) * inv_dt);
     float swe_next = (is_ice && dyn_ice) ? swe_after : (swe_after - glac_runoff * dt);
@@ -7723,16 +7723,53 @@ kernel void soil_hydro_5layer_col(
         dpsi_dth[k] = min(-b_k[k] * psi[k] / th_safe[k], 1.0e6f);
     }
 
+    // Inline root-zone depth & weights (compute before interface percolation so alpha_rk drives macropores)
+    float theta_wp_k[5];
+    float s_fc_k[5];
+    float dtheta_paw_eff = dtheta_paw;
+    float fc_4 = 0.0f;
+    if (has_org) {
+        float psi_abs = fabs(psi_sat);
+        float paw_num = 0.0f;
+        for (uint k = 0u; k < 5u; ++k) {
+            float inv_bk = 1.0f / b_k[k];
+            float s_fck = pow(psi_abs / 3.3f, inv_bk);
+            s_fc_k[k] = s_fck;
+            float fc_k = por_k[k] * s_fck;
+            float wp_k = por_k[k] * pow(psi_abs / 150.0f, inv_bk);
+            theta_wp_k[k] = wp_k;
+            paw_num += dz[k] * (fc_k - wp_k);
+            fc_4 = fc_k;
+        }
+        dtheta_paw_eff = max(paw_num / max(z_tot, 1.0e-6f), 0.05f);
+    } else {
+        float s_fc_const = pow(fabs(psi_sat) / 3.3f, 1.0f / b_clapp);
+        fc_4 = por * s_fc_const;
+        for (uint k = 0u; k < 5u; ++k) {
+            s_fc_k[k] = s_fc_const;
+            theta_wp_k[k] = theta_wp;
+        }
+    }
+    float z_root = clamp(max(s_root_in[i], 20.0f) / (rho_w * dtheta_paw_eff), 0.15f, z_tot);
+    float alpha_rk[5];
+    for (uint k = 0u; k < 5u; ++k) {
+        alpha_rk[k] = clamp((z_root - z_top[k]) / dz[k], 0.0f, 1.0f);
+    }
+    float alpha_root_bot = alpha_rk[4];
+
     float k_int[4];
     float q_int[4];
     float a_int[4];
     float c_int[4];
     for (uint k = 0u; k < 4u; ++k) {
-        float s_mid = 0.5f * (s_eff[k] + s_eff[k + 1u]);
+        float s_up = s_eff[k];
+        float s_dn = s_eff[k + 1u];
+        float s_mid = (s_up > s_dn) ? (0.75f * s_up + 0.25f * s_dn) : (0.50f * (s_up + s_dn));
+        float f_mac_k = 1.0f + 3.5f * alpha_rk[k + 1u] * clamp((s_up - s_fc_k[k]) / max(1.0f - s_fc_k[k], 0.05f), 0.0f, 1.0f);
         float fi_mid = min(f_ice[k], f_ice[k + 1u]);
         float ks_mid = 0.5f * (ksat_k[k] + ksat_k[k + 1u]);
         float exp_mid = 2.0f * 0.5f * (b_k[k] + b_k[k + 1u]) + 3.0f;
-        k_int[k] = fi_mid * ks_mid * pow(s_mid, exp_mid);
+        k_int[k] = fi_mid * ks_mid * f_mac_k * pow(s_mid, exp_mid);
         q_int[k] = k_int[k] * (1.0f + (psi[k] - psi[k + 1u]) / dz_int[k]);
         float k_dz = k_int[k] / dz_int[k];
         a_int[k] = k_dz * dpsi_dth[k];
@@ -7742,30 +7779,6 @@ kernel void soil_hydro_5layer_col(
     float exp_bot = 2.0f * b_k[4] + 3.0f;
     float k_bot = f_ice[4] * ksat_k[4] * pow(s_eff[4], exp_bot);
     float dk_bot_dth = exp_bot * k_bot / th_safe[4];
-
-    // Inline root-zone depth & weights (compute before TOPMODEL infiltration so z_root drives macropores)
-    float theta_wp_k[5];
-    float dtheta_paw_eff = dtheta_paw;
-    float fc_4 = 0.0f;
-    if (has_org) {
-        float psi_abs = fabs(psi_sat);
-        float paw_num = 0.0f;
-        for (uint k = 0u; k < 5u; ++k) {
-            float inv_bk = 1.0f / b_k[k];
-            float fc_k = por_k[k] * pow(psi_abs / 3.3f, inv_bk);
-            float wp_k = por_k[k] * pow(psi_abs / 150.0f, inv_bk);
-            theta_wp_k[k] = wp_k;
-            paw_num += dz[k] * (fc_k - wp_k);
-            fc_4 = fc_k;
-        }
-        dtheta_paw_eff = max(paw_num / max(z_tot, 1.0e-6f), 0.05f);
-    } else {
-        fc_4 = por * pow(fabs(psi_sat) / 3.3f, 1.0f / b_clapp);
-        for (uint k = 0u; k < 5u; ++k) {
-            theta_wp_k[k] = theta_wp;
-        }
-    }
-    float z_root = clamp(max(s_root_in[i], 20.0f) / (rho_w * dtheta_paw_eff), 0.15f, z_tot);
 
     // AOBA Formulation Eq. (7.36): column-wetness (0.60 m top 3 layers + water-table) TOPMODEL f_sat
     // and root-channel macropore conductivity enhancement.
@@ -7779,7 +7792,8 @@ kernel void soil_hydro_5layer_col(
     float f_sat_wet = has_aq ? (0.70f * s4 + 0.30f * f_aq * f_aq) : s4;
     float f_imp = 1.0f - f_ice[0];
     float f_sat = f_imp + (1.0f - f_imp) * f_sat_wet;
-    float f_macro = 1.0f + 2.5f * clamp((z_root - 0.25f) / 2.0f, 0.0f, 1.0f);
+    float fo_top = has_org ? clamp(f_org_in[i], 0.0f, 0.85f) : 0.0f;
+    float f_macro = (1.0f + 3.5f * clamp((z_root - 0.18f) / 1.8f, 0.0f, 1.0f)) * (1.0f + 0.6f * fo_top);
     float q_infil_cap = rho_w * f_ice[0] * (ksat_k[0] * f_macro) * clamp(
         1.0f + (psi_sat - psi[0]) / (0.5f * dz[0]), 1.0f, 1.0e4f
     );
@@ -7793,11 +7807,8 @@ kernel void soil_hydro_5layer_col(
     // Reserve e_soil from layer 0 so soil+root never underflow layer 0
     float avail[5];
     float w_avail = 0.0f;
-    float alpha_root_bot = 0.0f;
     for (uint k = 0u; k < 5u; ++k) {
-        float ak = clamp((z_root - z_top[k]) / dz[k], 0.0f, 1.0f);
-        if (k == 4u) alpha_root_bot = ak;
-        float av_k = rho_w * dz[k] * ak * max(wl[k] - theta_wp_k[k], 0.0f);
+        float av_k = rho_w * dz[k] * alpha_rk[k] * max(wl[k] - theta_wp_k[k], 0.0f);
         if (k == 0u) av_k = max(av_k - e_soil_ms * rho_w * dt, 0.0f);
         avail[k] = av_k;
         w_avail += av_k;
@@ -9472,17 +9483,18 @@ def run_crm_sgs_metal(
             "dThm": torch.empty((nz, n_col, ny, nx), device=dev, dtype=torch.float32),
             "cs_lam2": None,
             "cs_meta": None,
-            "dz_ref": None,
+            "dz_ptr": -1,
             "dz_ver": -1,
         }
         _cache_put(_SGS_WS_CACHE, key, ws)
 
-    dz_ver = getattr(dz_c, "_version", 0)
-    cs_meta = (float(dx), float(dy), float(c_s))
-    if ws["cs_lam2"] is None or ws["cs_meta"] != cs_meta or ws["dz_ref"] is not dz_c or ws["dz_ver"] != dz_ver:
+    dz_ptr = int(dz_c.data_ptr())
+    dz_ver = int(getattr(dz_c, "_version", 0))
+    cs_meta = (float(dx), float(dy), float(c_s), int(dz_cols))
+    if ws["cs_lam2"] is None or ws["cs_meta"] != cs_meta or ws.get("dz_ptr") != dz_ptr or ws["dz_ver"] != dz_ver:
         ws["cs_lam2"] = _scotti_cs_lam2(dz_2d, dx, dy, c_s)
         ws["cs_meta"] = cs_meta
-        ws["dz_ref"] = dz_c
+        ws["dz_ptr"] = dz_ptr
         ws["dz_ver"] = dz_ver
 
     grav_eff = float(C.GRAVITY if gravity is None else gravity)

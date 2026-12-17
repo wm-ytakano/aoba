@@ -134,8 +134,8 @@ EMISSIVITY_OCEAN: float = 0.985    # Thermal IR emissivity of seawater/sea ice [
 
 # Fractional-lead sea-ice constants (Hibler, 1979; Semtner, 1976; McPhee, 1992)
 MC_SEAICE_CRIT: float = 460.0      # Demarcation sea-ice mass for 100% ice cover (h_0 = 0.50 m) [kg m^-2]
-ALB_SEAICE_VIS: float = 0.82       # Bare sea-ice visible albedo [-] (Semtner, 1976; Ebert & Curry, 1993)
-ALB_SEAICE_NIR: float = 0.54       # Bare sea-ice near-IR albedo [-]
+ALB_SEAICE_VIS: float = 0.71       # Bare melting sea-ice visible albedo [-] (Perovich et al., 2002; Ebert & Curry, 1993)
+ALB_SEAICE_NIR: float = 0.34       # Bare melting sea-ice near-IR albedo [-]
 ALB_POND_VIS: float = 0.27         # Bare sea-ice melt-pond visible albedo [-] (Perovich et al., 2002)
 ALB_POND_NIR: float = 0.08         # Bare sea-ice melt-pond near-IR albedo [-]
 C_H_ICE_OCN: float = 0.0012        # Ocean-ice turbulent basal heat transfer Stanton number [-] (McPhee, 1992)
@@ -526,17 +526,15 @@ def compute_ocean_albedo_briegleb(mu0: torch.Tensor) -> tuple[torch.Tensor, torc
 
 
 def compute_bare_soil_albedo_moisture(w_liq_top: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Map-free moisture-dependent bare-soil VIS & NIR albedo (Oleson et al., 2013, CLM4.5 Sec. 3.2).
+    """Map-free moisture-dependent bare-soil VIS & NIR albedo (Oleson et al., 2013; Lawrence & Chase, 2007).
 
-    Dry hyper-arid sand/mineral soil reaches `(VIS = 0.28, NIR = 0.50)` (sustaining subtropical
-    desert radiative cooling; Charney, 1975), darkening smoothly with volumetric topsoil water
-    `Delta = max(0.11 - 0.40 * w_liq_top, 0)` down to wet soil `(VIS = 0.14, NIR = 0.28)`.
+    Dry mineral regolith/soil reaches `(VIS = 0.20, NIR = 0.36)` (broadband ~0.286, MODIS bare-soil
+    median), darkening smoothly with topsoil water down to saturated dark soil `(VIS = 0.10, NIR = 0.20)`.
     """
     wetness = torch.clamp(w_liq_top / SOIL_POROSITY, 0.0, 1.0)
-    # Continuous smooth reduction from dry desert sand (broadband ~0.317) to moist soil (~0.169)
     dry_fac = torch.pow(1.0 - wetness, 1.5)
-    alb_vis = 0.11 + 0.11 * dry_fac
-    alb_nir = 0.22 + 0.18 * dry_fac
+    alb_vis = 0.10 + 0.10 * dry_fac
+    alb_nir = 0.20 + 0.16 * dry_fac
     return alb_vis, alb_nir
 
 
@@ -1006,19 +1004,31 @@ def _soil_hydro_core(
     # Inline root-zone depth & weights (compute before TOPMODEL infiltration so z_root drives macropores)
     z_tot = sum(SOIL_LAYER_DEPTHS)
     if f_org_soil is not None:
-        theta_fc_k = por_k * torch.pow(torch.full_like(b_k, abs(PSI_SAT_SOIL) / 3.3), 1.0 / b_k)
+        s_fc_k = torch.pow(torch.full_like(b_k, abs(PSI_SAT_SOIL) / 3.3), 1.0 / b_k)
+        theta_fc_k = por_k * s_fc_k
         theta_wp_k = por_k * torch.pow(torch.full_like(b_k, abs(PSI_SAT_SOIL) / 150.0), 1.0 / b_k)
         dtheta_paw_eff = torch.clamp((dz * (theta_fc_k - theta_wp_k)).sum(dim=0) / z_tot, min=0.05)
     else:
-        theta_fc = SOIL_POROSITY * (abs(PSI_SAT_SOIL) / 3.3) ** (1.0 / B_CLAPP_SOIL)
+        s_fc_k = (abs(PSI_SAT_SOIL) / 3.3) ** (1.0 / B_CLAPP_SOIL)
+        theta_fc = SOIL_POROSITY * s_fc_k
         theta_wp_k = SOIL_POROSITY * (abs(PSI_SAT_SOIL) / 150.0) ** (1.0 / B_CLAPP_SOIL)
         dtheta_paw_eff = max(theta_fc - theta_wp_k, 0.05)
     z_root = torch.clamp(torch.clamp(s_root_cap, min=20.0) / (RHO_WATER * dtheta_paw_eff), min=0.15, max=z_tot)
     alpha_root = torch.clamp((z_root.unsqueeze(0) - z_top) / dz, 0.0, 1.0)
 
-    s_int = 0.5 * (s_eff[:-1] + s_eff[1:])
+    # Coarse-grid wetting-front upstream weighting + root-channel macropore percolation (Beven & Germann, 1982;
+    # Fan et al., 2017; AOBA Formulation Eq. 7.37) so wet-season recharge penetrates past thin top layers.
+    s_up = s_eff[:-1]
+    s_dn = s_eff[1:]
+    s_int = torch.where(s_up > s_dn, 0.75 * s_up + 0.25 * s_dn, 0.50 * (s_up + s_dn))
+    if isinstance(s_fc_k, torch.Tensor):
+        s_fc_up = s_fc_k[:-1]
+        fc_exc = torch.clamp((s_up - s_fc_up) / torch.clamp(1.0 - s_fc_up, min=0.05), 0.0, 1.0)
+    else:
+        fc_exc = torch.clamp((s_up - s_fc_k) / max(1.0 - s_fc_k, 0.05), 0.0, 1.0)
+    f_macro_int = 1.0 + 3.5 * alpha_root[1:] * fc_exc
     f_ice_int = torch.minimum(f_ice[:-1], f_ice[1:])
-    k_int = f_ice_int * ksat_mid * torch.pow(s_int, exp_k_mid)
+    k_int = f_ice_int * ksat_mid * f_macro_int * torch.pow(s_int, exp_k_mid)
     q_int = k_int * (1.0 + (psi[:-1] - psi[1:]) / dz_int)
 
     k_bot = f_ice[-1] * ksat_bot * torch.pow(s_eff[-1], exp_k_bot)
@@ -1037,7 +1047,8 @@ def _soil_hydro_core(
         f_sat_wet = torch.pow(s_top3, 4.0)
     f_imp = 1.0 - f_ice[0]
     f_sat = f_imp + (1.0 - f_imp) * f_sat_wet
-    f_macro = 1.0 + 2.5 * torch.clamp((z_root - 0.25) / 2.0, 0.0, 1.0)
+    fo_top = torch.clamp(f_org_soil[0], 0.0, 0.85) if f_org_soil is not None else 0.0
+    f_macro = (1.0 + 3.5 * torch.clamp((z_root - 0.18) / 1.8, 0.0, 1.0)) * (1.0 + 0.6 * fo_top)
     q_infil_cap = RHO_WATER * f_ice[0] * (ksat_top * f_macro) * torch.clamp(
         1.0 + (PSI_SAT_SOIL - psi[0]) / (0.5 * SOIL_LAYER_DEPTHS[0]), min=1.0, max=1.0e4
     )
@@ -1902,7 +1913,7 @@ def _land_post_newton_core(
     g_into_soil = sw_abs + lw_down - lw_up_l - shf_l - lhf_l - C.L_F0 * (melt_tot + bare_ice_melt_pot) - s_can
     swe_after_melt = torch.clamp(swe_mid - melt_tot * dt, min=0.0)
 
-    f_glac_calve = -math.expm1(-min(max(float(dt) / (90.0 * 86400.0), 0.0), 10.0))
+    f_glac_calve = -math.expm1(-min(max(float(dt) / (60.0 * 86400.0), 0.0), 10.0))
     if dynamic_icesheet_active:
         glacier_runoff = torch.where(
             is_ice,
@@ -2103,10 +2114,11 @@ def _ocean_seaice_post_core(
         imp_mult = 1.0 - torch.clamp(180.0 * torch.sqrt(bc_m) + 3.5 * torch.sqrt(du_m), 0.0, 0.45)
     else:
         imp_mult = 1.0
-    fp0 = torch.clamp(f_pond, 0.0, 0.12) if f_pond is not None else torch.zeros_like(f_sn_ice)
+    pond_cap = 0.26 * (0.15 + 0.85 * torch.clamp((f_ice - 0.35) / 0.50, 0.0, 1.0))
+    fp0 = torch.minimum(torch.clamp(f_pond, min=0.0), pond_cap) if f_pond is not None else torch.zeros_like(f_sn_ice)
     w_wet_sn = torch.clamp((t_seaice - (C.T_FREEZE - 1.5)) / 1.5, 0.0, 1.0)
-    alb_sn_v_ice = ALB_SNOW_VIS_NEW - 0.12 * w_wet_sn
-    alb_sn_n_ice = ALB_SNOW_NIR_NEW - 0.15 * w_wet_sn
+    alb_sn_v_ice = ALB_SNOW_VIS_NEW - 0.16 * w_wet_sn
+    alb_sn_n_ice = ALB_SNOW_NIR_NEW - 0.24 * w_wet_sn
     bare_vis = (1.0 - fp0) * ALB_SEAICE_VIS + fp0 * ALB_POND_VIS
     bare_nir = (1.0 - fp0) * ALB_SEAICE_NIR + fp0 * ALB_POND_NIR
     ice_vis = ((1.0 - f_sn_ice) * bare_vis + f_sn_ice * alb_sn_v_ice) * imp_mult
@@ -2180,13 +2192,13 @@ def _ocean_seaice_post_core(
 
     e_freeze = cw_ml * torch.clamp(t_frz_s - t_ml_prov, min=0.0)
     dt_ml_pos = torch.clamp(t_ml_prov - t_frz_s, min=0.0)
-    has_lead_frazil = ((1.0 - f_ice) > 0.01) & (g_down_ow0 < 0.0) & (dt_ml_pos > 0.0) & (dt_ml_pos < 0.40)
+    has_lead_frazil = ((1.0 - f_ice) > 0.01) & (g_down_ow0 < 0.0) & (dt_ml_pos > 0.0) & (dt_ml_pos < 0.90)
     e_frazil = torch.where(
         has_lead_frazil,
         torch.clamp(
             torch.minimum(
-                cw_ml * (0.40 - dt_ml_pos),
-                -float(dt) * (1.0 - f_ice) * g_down_ow0 * 0.35 * (1.0 - dt_ml_pos / 0.40),
+                cw_ml * (0.90 - dt_ml_pos),
+                -float(dt) * (1.0 - f_ice) * g_down_ow0 * 0.55 * (1.0 - dt_ml_pos / 0.90),
             ),
             min=0.0,
         ),
@@ -2251,7 +2263,7 @@ def _ocean_seaice_post_core(
         drain_fac = torch.exp(-max(float(dt), 1.0) / tau_drain)
         f_pond_next = torch.where(
             m_si_next > 1.0e-6,
-            torch.clamp(fp0 * drain_fac + df_melt, 0.0, 0.12),
+            torch.minimum(torch.clamp(fp0 * drain_fac + df_melt, min=0.0), pond_cap),
             torch.zeros_like(fp0),
         )
         return res + (f_pond_next,)

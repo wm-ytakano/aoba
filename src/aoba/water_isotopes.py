@@ -285,6 +285,39 @@ def precip_isotope_step_terms(iso: WaterIsotopeState, precip: torch.Tensor) -> d
     return {"iso_p": p, "iso_p_d18o": p * iso.d18o_precip_permil, "iso_p_dd": p * iso.dd_precip_permil}
 
 
+def inland_isotope_step_terms(
+    iso: WaterIsotopeState, discharge_m3s: torch.Tensor | None, f_lake: torch.Tensor | None,
+) -> dict[str, torch.Tensor]:
+    """Return the river and lake terms of one step, to be summed over time for `inland_isotope_means`."""
+    out: dict[str, torch.Tensor] = {}
+    if discharge_m3s is not None and iso.x_river_18o is not None and iso.x_river_hdo is not None:
+        q = discharge_m3s
+        out.update(iso_riv_q=q, iso_riv_d18o=1000.0 * q * iso.x_river_18o, iso_riv_dd=1000.0 * q * iso.x_river_hdo)
+    if f_lake is not None and iso.x_lake_18o is not None and iso.x_lake_hdo is not None:
+        out.update(
+            iso_lak_f=f_lake, iso_lak_d18o=1000.0 * f_lake * iso.x_lake_18o[0], iso_lak_dd=1000.0 * f_lake * iso.x_lake_hdo[0]
+        )
+    return out
+
+
+def inland_isotope_means(sums: dict[str, torch.Tensor], count: int) -> dict[str, torch.Tensor]:
+    """Turn summed `inland_isotope_step_terms` into output fields; NaN where there is no river or lake.
+
+    River deltas are weighted by discharge and lake deltas by lake area.
+    """
+    out: dict[str, torch.Tensor] = {}
+    for key, name in (("riv", "river"), ("lak", "lake")):
+        weight = sums.get("iso_riv_q" if key == "riv" else "iso_lak_f")
+        if weight is None:
+            continue
+        w_nan = torch.where(weight > 0.0, weight, torch.full_like(weight, float("nan")))
+        out[f"d18o_{name}_permil"] = sums[f"iso_{key}_d18o"] / w_nan
+        out[f"dd_{name}_permil"] = sums[f"iso_{key}_dd"] / w_nan
+        if key == "riv":
+            out["river_discharge_m3s"] = weight / float(max(count, 1))
+    return out
+
+
 def precip_weighted_isotope_means(sums: dict[str, torch.Tensor], count: int) -> dict[str, torch.Tensor]:
     """Turn `count` summed steps of `precip_isotope_step_terms` into output fields; ratios are NaN where it stayed dry.
 

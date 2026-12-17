@@ -94,11 +94,11 @@ BNF_COST_S: float = 10.0           # FUN/Houlton BNF base carbon cost factor [kg
 BNF_COST_A: float = -3.62          # Houlton et al. (2008) nitrogenase temperature curve intercept [-]
 BNF_COST_B: float = 0.27           # Houlton et al. (2008) nitrogenase temperature slope [C^-1]
 BNF_COST_C: float = 25.15          # Houlton et al. (2008) nitrogenase optimum temperature [C]
-BNF_MAX_NPP_FRAC: float = 0.036    # Max fraction of daytime positive NPP allocatable to symbiotic BNF (Fisher et al., 2010) [-]
+BNF_MAX_NPP_FRAC: float = 0.085    # Max fraction of daytime positive NPP allocatable to symbiotic BNF (Fisher et al., 2010) [-]
 BNF_NMIN_HALF_INHIB: float = 0.005 # Soil mineral-N half-inhibition scale for symbiotic N2 fixation [kg N m^-2] (Fisher et al., 2010 FUN)
-BNF_ASYM_MAX_YR: float = 2.0e-4    # Asymbiotic free-living BNF max rate at 25 C [kg N m^-2 yr^-1] (~15-25 Tg N/yr)
-N_LEACH_RATE_YR: float = 0.60      # Mineral-N leaching rate constant under wet soil drainage [yr^-1]
-N_DENIT_RATE_YR: float = 0.80      # Anaerobic denitrification rate constant under waterlogging [yr^-1]
+BNF_ASYM_MAX_YR: float = 4.5e-4    # Asymbiotic free-living BNF max rate at 25 C [kg N m^-2 yr^-1]
+N_LEACH_RATE_YR: float = 0.22      # Mineral-N leaching rate constant under wet soil drainage [yr^-1]
+N_DENIT_RATE_YR: float = 0.28      # Anaerobic denitrification rate constant under waterlogging [yr^-1]
 N_MIN_INIT: float = 0.0025         # Map-free initial soil mineral N stock (~2.5 g N m^-2, ~0.3 Pg N globally) [kg N m^-2]
 PHI_N_EMA_DAYS: float = 15.0       # Smoothing timescale for N sufficiency factor phi_N [days]
 
@@ -472,8 +472,8 @@ def _sync_lai_and_shed_excess_leaf(
     # trunks never experience spurious dormant-season dieback.
     hc_cur = torch.clamp(bio.h_canopy, min=0.05)
     f_crown_h = hc_cur / (hc_cur + 1.5)
-    c_wood_cap = (1.35 * 0.16) * f_crown_h * torch.pow(hc_cur, 1.30)
-    relax_wd = -math.expm1(-float(dt) / (180.0 * 86400.0))
+    c_wood_cap = (1.12 * 0.16) * f_crown_h * torch.pow(hc_cur, 1.30)
+    relax_wd = -math.expm1(-float(dt) / (45.0 * 86400.0))
     c_wood_cur = torch.clamp(lc.c_wood, min=0.0)
     d_c_wdie = relax_wd * torch.clamp(c_wood_cur - c_wood_cap, min=0.0) * is_land_f
     if enable_nitrogen and lc.n_wood is not None and lc.n_lit_slow is not None:
@@ -493,7 +493,7 @@ def _sync_lai_and_shed_excess_leaf(
     lai_cur_pos = torch.clamp(bio.lai, min=0.0)
     h_herb_cur = 0.05 + 0.35 * (lai_cur_pos / (lai_cur_pos + 1.5))
     h_from_wood = h_herb_cur + torch.pow(
-        torch.clamp(lc.c_wood, min=0.0) / torch.clamp(0.10 * f_crown_h, min=1.0e-3),
+        torch.clamp(lc.c_wood, min=0.0) / torch.clamp(0.024 * f_crown_h, min=1.0e-3),
         1.0 / 1.30,
     )
     h_tgt = torch.minimum(bio.h_canopy, h_from_wood)
@@ -816,11 +816,11 @@ def step_land_carbon_and_fire(
 
     # 2. Functional-Balance Carbon Allocation (Stocker & Prentice, 2024; height + N sufficiency + moisture stress)
     hc_pos = torch.clamp(h_canopy, min=0.0)
-    hc_sq = hc_pos * hc_pos
-    f_wood_base = 0.38 * (hc_sq / (hc_sq + 16.0))
+    f_xylo_w = torch.sigmoid((t0_c - 5.0) * 0.5)
+    f_wood_base = f_xylo_w * (0.08 + 0.30 * (hc_pos / (hc_pos + 3.5)))
     f_root_base = 0.45 * (1.0 - f_wood_base)
     phi_prev = torch.clamp(lc.phi_n, 0.15, 1.0) if (enable_nitrogen and lc.phi_n is not None) else torch.ones_like(hc_pos)
-    d_mst_shift = 0.16 * (1.0 - f_mst_root)
+    d_mst_shift = 0.24 * (1.0 - f_mst_root)
     if enable_nitrogen:
         # Under N or water scarcity, shift C allocation into fine roots to forage for soil resources
         f_root = torch.clamp(f_root_base + 0.35 * (1.0 - phi_prev) + d_mst_shift, 0.15, 0.72)
@@ -865,8 +865,9 @@ def step_land_carbon_and_fire(
         # Optimal leaf C:N from Dong et al. (2022), Wright et al. (2004 LES) & Stocker & Prentice (2024):
         # N_area = n_rub*Vcmax25 + n_struct*LMA, with LMA increasing under evergreen habit, cold, or N scarcity
         fevg_v = torch.clamp(f_evg, 0.0, 1.0) if f_evg is not None else torch.full_like(hc_pos, 0.5)
+        fc4_n = torch.clamp(f_c4, 0.0, 1.0) if f_c4 is not None else torch.zeros_like(hc_pos)
         f_cold_n = torch.sigmoid((-t0_c) / 5.0)
-        lma_kgc = 0.045 + 0.055 * fevg_v + 0.025 * f_cold_n + 0.035 * (1.0 - phi_prev)
+        lma_kgc = 0.045 + 0.055 * fevg_v + 0.025 * f_cold_n + 0.035 * (1.0 - phi_prev) + 0.018 * fc4_n * (1.0 - f_mst_root)
         vc25_tot = torch.clamp(vcmax25_eff, min=5.0, max=400.0) if vcmax25_eff is not None else torch.full_like(hc_pos, 45.0)
         vc25 = torch.clamp(vc25_tot / torch.clamp(lai, min=0.25), min=5.0, max=200.0)
         n_area_opt = N_RUBISCO_SLOPE * vc25 + N_STRUCT_SLOPE * lma_kgc
@@ -880,8 +881,8 @@ def step_land_carbon_and_fire(
         nturn_l_lit = nturn_l_tot - N_RETRANS_LEAF * nturn_l_tot
         nturn_r_lit = nturn_r_tot - N_RETRANS_ROOT * nturn_r_tot
 
-        # Gross & net plant N demand: daytime new-growth demand + smooth 12-day organ stoichiometric deficit uptake
-        f_upt = -math.expm1(-float(dt) / (12.0 * C.SECONDS_PER_DAY))
+        # Gross & net plant N demand: daytime new-growth demand + smooth 60-day organ stoichiometric deficit uptake
+        f_upt = -math.expm1(-float(dt) / (60.0 * C.SECONDS_PER_DAY))
         d_nl_def = torch.clamp(torch.clamp(lc.c_leaf, min=0.0) / cn_leaf_opt - torch.clamp(lc.n_leaf, min=0.0), min=0.0) * f_upt
         d_nr_def = torch.clamp(torch.clamp(lc.c_root, min=0.0) / CN_ROOT_TARGET - torch.clamp(lc.n_root, min=0.0), min=0.0) * f_upt
         d_nw_def = torch.clamp(torch.clamp(lc.c_wood, min=0.0) / CN_WOOD_TARGET - torch.clamp(lc.n_wood, min=0.0), min=0.0) * f_upt
@@ -889,6 +890,7 @@ def step_land_carbon_and_fire(
         w_nr = (pos_in * (f_root / CN_ROOT_TARGET) + d_nr_def) * is_land
         w_nw = (pos_in * (f_wood / CN_WOOD_TARGET) + d_nw_def) * is_land
         d_n_gross = w_nl + w_nr + w_nw
+        d_n_new = pos_in * (f_leaf / cn_leaf_opt + f_root / CN_ROOT_TARGET + f_wood / CN_WOOD_TARGET) * is_land
         d_n_net = torch.clamp(d_n_gross - n_retrans, min=0.0)
 
         # First-principles soil solute-transport N uptake (Stocker & Prentice, 2024):
@@ -904,7 +906,7 @@ def step_land_carbon_and_fire(
         u_mass = f_mass * n_min_avail
 
         root_eff = torch.clamp(lc.c_root, min=0.0) / (torch.clamp(lc.c_root, min=0.0) + N_ROOT_HALF_SAT)
-        k_diff = N_UPTAKE_K_YR * f_moist[0] * f_freeze[0] * root_eff
+        k_diff = N_UPTAKE_K_YR * (0.5 * (f_moist[0] * f_freeze[0] + f_moist[1] * f_freeze[1])) * root_eff
         f_diff = -torch.expm1(-torch.clamp(k_diff * dt_yr, max=20.0))
         u_diff = f_diff * torch.clamp(n_min_avail - u_mass, min=0.0)
         u_soil_pot = u_mass + u_diff
@@ -922,12 +924,20 @@ def step_land_carbon_and_fire(
         f_t_bnf = torch.clamp(BNF_COST_S / cost_fix, 0.0, 1.0)
         bnf_asym = (BNF_ASYM_MAX_YR * dt_yr) * f_t_bnf * f_moist[0] * f_freeze[0] * is_land
 
-        # Update N sufficiency EMA phi_N in [0.15, 1.0] strictly during daytime active growth demand (pos_in > 0)
+        # Update N sufficiency EMA phi_N in [0.15, 1.0] from daytime new-growth supply + foliar stoichiometry
         n_supply_tot = n_retrans + u_soil + bnf_sym
-        has_demand = (pos_in > 1.0e-12) & (d_n_gross > 1.0e-12)
+        c_leaf_pos = torch.clamp(lc.c_leaf, min=0.0)
+        n_leaf_pos = torch.clamp(lc.n_leaf, min=0.0)
+        cn_ratio_fac = torch.where(
+            c_leaf_pos > 1.0e-3,
+            torch.clamp(cn_leaf_opt / torch.clamp(c_leaf_pos / torch.clamp(n_leaf_pos, min=1.0e-6), min=15.0), 0.20, 1.0),
+            torch.ones_like(c_leaf_pos),
+        )
+        has_demand = (pos_in > 1.0e-8) & (d_n_new > 1.0e-12)
+        phi_sup = torch.clamp(n_supply_tot / torch.clamp(d_n_new, min=1.0e-12), 0.0, 1.0)
         phi_inst = torch.where(
             has_demand,
-            torch.clamp(n_supply_tot / torch.clamp(d_n_gross, min=1.0e-12), 0.15, 1.0),
+            torch.clamp(0.70 * phi_sup + 0.30 * cn_ratio_fac, 0.15, 1.0),
             phi_prev,
         )
         alpha_phi = -math.expm1(-dt / (PHI_N_EMA_DAYS * C.SECONDS_PER_DAY))
@@ -1474,6 +1484,7 @@ def apply_lulcc_carbon_fluxes(
 
     if lc.c_wood_prod is None:
         lc.c_wood_prod = torch.zeros_like(lc.c_wood)
+    if lc.c_wood_prod_comp is None:
         lc.c_wood_prod_comp = torch.zeros_like(lc.c_wood)
     assert lc.c_wood_prod_comp is not None
 

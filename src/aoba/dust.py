@@ -77,9 +77,9 @@ def _dry_threshold_coefficient() -> float:
 V_SETTLE_DUST: float = 4.0e-3        # Legacy single-mode settling velocity (~1.5 um radius) [m s^-1]
 V_DEP_DUST: float = 6.0e-3           # Legacy single-mode dry deposition velocity [m s^-1]
 ALPHA_WET_SCAV: float = 0.50         # Legacy single-mode wet scavenging coefficient [m^2 kg^-1]
-# 2-mode size-segregated removal speeds (Zender et al., 2003; Mahowald et al., 2006)
-V_SETTLE_DUST_FINE: float = 5.0e-4   # Fine mode (0.1-2.5 um): long-range intercontinental transport [m s^-1]
-V_DEP_DUST_FINE: float = 1.5e-3      # Fine mode surface dry deposition velocity [m s^-1]
+# 2-mode size-segregated removal speeds (Zender et al., 2003; Mahowald et al., 2006; Kok et al., 2021)
+V_SETTLE_DUST_FINE: float = 1.4e-3   # Fine mode (0.1-2.5 um): ~5.5 d global / ~8-9 d desert CBL residence [m s^-1]
+V_DEP_DUST_FINE: float = 3.5e-3      # Fine mode surface dry deposition velocity [m s^-1]
 ALPHA_WET_SCAV_FINE: float = 0.40    # Fine mode precipitation washout [m^2 kg^-1]
 V_SETTLE_DUST_COARSE: float = 8.0e-3 # Coarse mode (2.5-10 um): rapid near-source settling [m s^-1]
 V_DEP_DUST_COARSE: float = 1.2e-2    # Coarse mode surface dry deposition velocity [m s^-1]
@@ -117,7 +117,10 @@ def _compute_dust_emission_sub_core(
     is_land = (surf_type == _sfc.SURF_LAND).to(dtype)
 
     # Mobilizable bare fraction f_m = (1 - f_sno)(1 - f_v)(1 - f_water) * liquid fraction (Eqs. 31.2-31.3)
-    f_v = torch.clamp(torch.clamp(lai, min=0.0) / DUST_VAI_MBL_THR, 0.0, 1.0)
+    # Include standing dead stem & litter cover VAI = LAI + 0.35*(1 - exp(-LAI/0.35)) so emerging Sahel vegetation stabilizes soil
+    lai_pos = torch.clamp(lai, min=0.0)
+    vai = lai_pos + 0.35 * (-torch.expm1(-lai_pos / 0.35))
+    f_v = torch.clamp(vai / DUST_VAI_MBL_THR, 0.0, 1.0)
     f_w_mask = (1.0 - torch.clamp(f_water_sub, 0.0, 1.0)) if f_water_sub is not None else 1.0
     w_liq = torch.clamp(w_liq_soil_top, min=0.0)
     w_ice = torch.clamp(w_ice_soil_top, min=0.0)

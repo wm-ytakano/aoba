@@ -289,7 +289,7 @@ def export_cmip7_fx_xarray(model: "AOBAState") -> xr.Dataset:
     fx_attrs.update({
         "Conventions": "CF-1.11 UGRID-1.0",
         "cmip7_dreq": "v1.2 ESM-BCV fx",
-        "source_id": "AOBA-1-0",
+        "source_id": "AOBA-1-1",
         "experiment_id": str(getattr(model.cfg, "cmip_experiment_id", "piControl")),
         "variant_label": str(getattr(model.cfg, "cmip_variant_label", "r1i1p1f1")),
         "parent_experiment_id": str(getattr(model.cfg, "cmip_parent_experiment_id", "piControl")),
@@ -360,8 +360,13 @@ def sample_cmip7_fields(
     dz0 = atmos.z_c[0] - atmos.z_w[0]
     p_sfc = pres_c[0] + C.GRAVITY * atmos.rho_d[0] * (1.0 + atmos.q_v[0]) * dz0
     tv0 = temp_c[0] * (1.0 + C.ZVIR * atmos.q_v[0])
-    # WMO hypsometric sea-level pressure reduction
-    psl = p_sfc * torch.exp((C.GRAVITY * atmos.z_w[0]) / (C.R_D * torch.clamp(tv0 + 0.5 * 0.0065 * atmos.z_w[0], min=180.0)))
+    # WMO / ECMWF Shuell high-plateau virtual-temperature sea-level pressure reduction (Trenberth et al., 1993)
+    z_s = torch.clamp(atmos.z_w[0], min=0.0)
+    tv_sfc = torch.where(tv0 < 255.0, 0.5 * (255.0 + tv0), tv0)
+    tv_msl = torch.minimum(tv_sfc + 0.0065 * z_s, torch.full_like(tv_sfc, 290.5))
+    tv_sfc = torch.where(tv_sfc > 290.5, 0.5 * (290.5 + tv_sfc), tv_sfc)
+    t_col_psl = torch.clamp(0.5 * (tv_sfc + tv_msl), min=180.0)
+    psl = p_sfc * torch.exp((C.GRAVITY * z_s) / (C.R_D * t_col_psl))
 
     sd = model.last_sfc_diag_sub
     if sd is not None and getattr(sd, "t_rad_sfc", None) is not None:
@@ -379,7 +384,10 @@ def sample_cmip7_fields(
     dz_4 = atmos.dz_c[:, :, None, None]
     prw = (atmos.rho_d * atmos.q_v * atmos.dz_c).sum(dim=0)
     lwp_sub = (crm.rho_d * crm.q_c * dz_4).sum(dim=0)
-    iwp_sub = (crm.rho_d * crm.q_i * dz_4).sum(dim=0)
+    qs_4 = getattr(crm, "q_s", None)
+    if qs_4 is None:
+        qs_4 = torch.where(temp_c[:, :, None, None] < 263.15, crm.q_p, torch.zeros_like(crm.q_p))
+    iwp_sub = (crm.rho_d * (crm.q_i + 0.5 * qs_4) * dz_4).sum(dim=0)
     clwvi = (lwp_sub + iwp_sub).reshape(nc, -1).mean(dim=-1)
     clivi = iwp_sub.reshape(nc, -1).mean(dim=-1)
     # COSP ISCCP/MODIS optical-depth threshold tau ~ 0.30 (~2.0 g m^-2 condensate path; Bodas-Salcedo et al., 2011)
@@ -803,6 +811,7 @@ class CMIP7MonthlyAccumulator:
 
     include_plev19: bool = True
     include_ocean_3d: bool = True
+    acc_device: torch.device | None = None
     sums: dict[str, torch.Tensor] = field(default_factory=dict)
     counts: dict[str, torch.Tensor] = field(default_factory=dict)
     sample_count: int = 0
@@ -819,17 +828,25 @@ class CMIP7MonthlyAccumulator:
     def update_step_extrema(self, model: "AOBAState", *, end_of_day: bool) -> None:
         """Track daily max/min of 2-m air temperature for CMIP7 `tasmax` and `tasmin`."""
         tas = _diagnose_tas_cell(model)
-        if self.day_tas_max is None:
+        if self.day_tas_max is None or self.day_tas_min is None:
             self.day_tas_max = tas.clone()
             self.day_tas_min = tas.clone()
         else:
+            if self.day_tas_max.device != tas.device:
+                self.day_tas_max = self.day_tas_max.to(device=tas.device)
+            if self.day_tas_min.device != tas.device:
+                self.day_tas_min = self.day_tas_min.to(device=tas.device)
             self.day_tas_max = torch.maximum(self.day_tas_max, tas)
             self.day_tas_min = torch.minimum(self.day_tas_min, tas)
         if end_of_day:
-            if self.tasmax_sum is None:
+            if self.tasmax_sum is None or self.tasmin_sum is None:
                 self.tasmax_sum = self.day_tas_max.clone()
                 self.tasmin_sum = self.day_tas_min.clone()
             else:
+                if self.tasmax_sum.device != self.day_tas_max.device:
+                    self.tasmax_sum = self.tasmax_sum.to(device=self.day_tas_max.device)
+                if self.tasmin_sum.device != self.day_tas_min.device:
+                    self.tasmin_sum = self.tasmin_sum.to(device=self.day_tas_min.device)
                 self.tasmax_sum += self.day_tas_max
                 self.tasmin_sum += self.day_tas_min
             self.day_extrema_count += 1
@@ -847,31 +864,32 @@ class CMIP7MonthlyAccumulator:
             self.sample_count += 1
             return
         src_dev = next(iter(fields.values())).device
-        acc_dev = _resolve_cmip7_acc_device(src_dev)
+        acc_dev = self.acc_device if self.acc_device is not None else _resolve_cmip7_acc_device(src_dev)
+        def _own_acc_tensor(t: torch.Tensor) -> torch.Tensor:
+            # Materialize contiguous owned storage so expanded 0-stride masks (e.g. `tsl`)
+            # never trigger self-overlapping in-place accumulation errors across devices.
+            return t.detach().contiguous().to(acc_dev).clone()
+
         if self.sample_count == 0:
             self.sums = {}
             for k, v in fields.items():
                 if k in masks:
-                    self.sums[k] = (torch.nan_to_num(v, nan=0.0) * masks[k]).detach().to(acc_dev)
+                    self.sums[k] = _own_acc_tensor(torch.nan_to_num(v, nan=0.0) * masks[k])
                 else:
-                    self.sums[k] = v.detach().to(acc_dev) if acc_dev != v.device else v.detach().clone()
-            self.counts = {
-                k: (m.detach().to(acc_dev) if acc_dev != m.device else m.detach().clone())
-                for k, m in masks.items()
-            }
+                    self.sums[k] = _own_acc_tensor(v)
+            self.counts = {k: _own_acc_tensor(m) for k, m in masks.items()}
         else:
             for k, v in fields.items():
                 v_clean = (torch.nan_to_num(v, nan=0.0) * masks[k] if k in masks else v).detach().to(acc_dev)
                 if k in self.sums:
                     self.sums[k] += v_clean
                 else:
-                    self.sums[k] = v_clean.clone() if acc_dev == v.device else v_clean
+                    self.sums[k] = _own_acc_tensor(v_clean)
             for k, m in masks.items():
-                m_acc = m.detach().to(acc_dev)
                 if k in self.counts:
-                    self.counts[k] += m_acc
+                    self.counts[k] += m.detach().to(acc_dev)
                 else:
-                    self.counts[k] = m_acc.clone() if acc_dev == m.device else m_acc
+                    self.counts[k] = _own_acc_tensor(m)
         self.sample_count += 1
         if model.ogcm is not None:
             from aoba.ocean_ogcm import compute_moc_and_oht_profiles
@@ -1004,7 +1022,7 @@ class CMIP7MonthlyAccumulator:
         mon_attrs.update({
             "Conventions": "CF-1.11 UGRID-1.0",
             "cmip7_dreq": "v1.2 ESM-BCV",
-            "source_id": "AOBA-1-0",
+            "source_id": "AOBA-1-1",
             "model": "AOBA (Ab initio Ocean-Biosphere-Atmosphere model)",
             "experiment_id": str(getattr(model.cfg, "cmip_experiment_id", "piControl")),
             "variant_label": str(getattr(model.cfg, "cmip_variant_label", "r1i1p1f1")),
@@ -1055,9 +1073,15 @@ class CMIP7MonthlyAccumulator:
         }
 
     def load_state_dict(self, state: dict[str, Any], device: torch.device) -> None:
-        acc_dev = _resolve_cmip7_acc_device(device)
-        self.sums = {k: v.to(device=acc_dev) for k, v in (state.get("sums") or {}).items()}
-        self.counts = {k: v.to(device=acc_dev) for k, v in (state.get("counts") or {}).items()}
+        acc_dev = self.acc_device if self.acc_device is not None else _resolve_cmip7_acc_device(device)
+        self.sums = {
+            k: v.detach().contiguous().to(device=acc_dev).clone()
+            for k, v in (state.get("sums") or {}).items()
+        }
+        self.counts = {
+            k: v.detach().contiguous().to(device=acc_dev).clone()
+            for k, v in (state.get("counts") or {}).items()
+        }
         self.sample_count = int(state.get("sample_count", 0))
         self.day_tas_max = state["day_tas_max"].to(device=device) if state.get("day_tas_max") is not None else None
         self.day_tas_min = state["day_tas_min"].to(device=device) if state.get("day_tas_min") is not None else None

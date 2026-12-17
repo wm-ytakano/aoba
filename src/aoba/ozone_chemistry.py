@@ -85,8 +85,8 @@ ECL_REF_PPBV: float = 3.5                # Late-20th-century CFC peak equivalent
 PSC_TEMP_K: float = 195.0                # NAT/ice polar stratospheric cloud threshold temperature [K]
 PSC_LOSS_RATE_S: float = 1.0 / (12.0 * C.SECONDS_PER_DAY)  # Sunlit PSC catalytic loss at eCl = 3.5 ppbv [s^-1]
 
-TROP_BG_PROD_S: float = 1.15e-14         # Clean pre-industrial background tropospheric P_O3 at mu0=1 (~20-35 ppbv) [mol/mol s^-1]
-TROP_HO2_SINK_S: float = 2.8e-7          # Background tropospheric HO2 + O3 loss (~41-day ceiling lifetime) [s^-1]
+TROP_BG_PROD_S: float = 1.85e-14         # Clean pre-industrial background tropospheric P_O3 at mu0=1 (~25-35 ppbv) [mol/mol s^-1]
+TROP_HO2_SINK_S: float = 2.2e-7          # Background tropospheric HO2 + O3 loss (~53-day ceiling lifetime) [s^-1]
 LNOX_O3_PROD_EFF: float = 10.0           # Net O3 molecules produced per LNOx N molecule in free troposphere [-]
 FIRE_O3_PROD_EFF: float = 0.04           # Net O3 mol per mol wildfire C (via CO/NOx/VOC precursors) [-]
 
@@ -272,9 +272,12 @@ def step_prognostic_ozone(
     f_strat = torch.sigmoid((130.0 - p_hpa) / 25.0)
     f_trop = 1.0 - f_strat
     n2o_fac = (torch.clamp(n2o_val, min=0.01) / N2O_PI_PPMV) if isinstance(n2o_val, torch.Tensor) else (max(float(n2o_val), 0.01) / N2O_PI_PPMV)
-    noy_vmr = 12.0e-9 * n2o_fac * torch.exp(-((torch.log(torch.clamp(p_hpa, min=0.3) / 6.0)) / 1.65) ** 2) * f_strat
+    noy_vmr = 10.2e-9 * n2o_fac * torch.exp(-((torch.log(torch.clamp(p_hpa, min=0.3) / 6.0)) / 1.65) ** 2) * f_strat
+    k_no_o3 = 3.0e-12 * torch.exp(-1500.0 / t_k)
+    j_no2 = is_day * 8.5e-3 * torch.exp(-torch.clamp(0.06 * amf, max=20.0))
+    f_no2 = 0.55 * torch.clamp((k_no_o3 * chi0 * m_cm3) / (k_no_o3 * chi0 * m_cm3 + j_no2 + 1.0e-12), 0.08, 0.65)
     k_no2_o = 5.1e-12 * torch.exp(210.0 / t_k)
-    l1_nox = 2.0 * k_no2_o * (0.45 * noy_vmr * m_cm3) * o_over_o3
+    l1_nox = 2.0 * k_no2_o * (f_no2 * noy_vmr * m_cm3) * o_over_o3
 
     h2o_vmr = torch.clamp(q_v * (28.9647 / 18.015), min=1.0e-6)
     h2o_strat = torch.clamp(h2o_vmr, min=4.5e-6)
@@ -317,7 +320,8 @@ def step_prognostic_ozone(
         p_trop = p_trop + p_fire * is_day
 
     f_o1d_h2o = (7.0 * h2o_vmr) / (1.0 + 7.0 * h2o_vmr)
-    l1_trop = f_trop * (j_o1d * f_o1d_h2o + TROP_HO2_SINK_S * (0.3 + 0.7 * mu0_pos))
+    f_ho2_t = torch.exp(-600.0 * (1.0 / t_k - 1.0 / 298.15))
+    l1_trop = f_trop * (j_o1d * f_o1d_h2o + TROP_HO2_SINK_S * f_ho2_t * (0.3 + 0.7 * mu0_pos))
 
     # 5. Surface dry deposition in k = 0 (Wesely, 1989) coupled to EEO LAI & snow/sea-ice
     is_land = (surf_type == SURF_LAND).to(dtype)
@@ -552,7 +556,30 @@ def step_stratospheric_ch4_oxidation(
     if dt_f <= 0.0:
         return
 
-    p_pa, _, _ = diagnose_pressure_temperature(rho_d, theta_m, q_v)
+    nz_c = int(q_v.shape[0])
+    z_c_atm = getattr(atmos, "z_c", None)
+    k_ch4_bot = 0
+    if isinstance(z_c_atm, torch.Tensor) and int(z_c_atm.shape[0]) == nz_c and nz_c >= 16:
+        # Below z = 11 km (p >= 220 hPa everywhere on Earth), sigmoid((6000 - p)/1000) <= 1.1e-7
+        # and dt/tau_ox <= 1e-4, so CH4 oxidation & Lyman-alpha photolysis increments are identically 0 in float32.
+        _z_key = (nz_c, int(z_c_atm.data_ptr()), tuple(z_c_atm.shape))
+        _z_hit = getattr(atmos, "_k_ch4_bot_cache", None)
+        if _z_hit is not None and _z_hit[0] == _z_key:
+            k_ch4_bot = int(_z_hit[1])
+        else:
+            z_max_k = z_c_atm.amax(dim=1) if z_c_atm.ndim == 2 else z_c_atm
+            k_ch4_bot = min(int((z_max_k < 11000.0).sum().item()), nz_c)
+            setattr(atmos, "_k_ch4_bot_cache", (_z_key, k_ch4_bot))
+    if k_ch4_bot >= nz_c:
+        return
+
+    sl = slice(k_ch4_bot, None)
+    rho_sl = rho_d[sl]
+    thm_sl = theta_m[sl]
+    qv_sl = q_v[sl]
+    qn_sl = q_n[sl]
+
+    p_pa, _, _ = diagnose_pressure_temperature(rho_sl, thm_sl, qv_sl)
     m_ratio = 18.01528 / 28.9647
     f_sun = (
         torch.clamp(2.0 * torch.clamp(mu0.to(dtype=dtype), min=0.0), min=0.0, max=1.0).unsqueeze(0)
@@ -568,37 +595,51 @@ def step_stratospheric_ch4_oxidation(
     qv_eq_strat = m_ratio * (3.5e-6 + CH4_H2O_YIELD * ch4_vmr * (1.0 - torch.pow(p_frac, 0.70)))
     tau_ox_s = 180.0 * C.SECONDS_PER_DAY
     alpha_strat = -torch.expm1(-torch.clamp(w_strat * (dt_f / tau_ox_s), 0.0, 5.0))
-    dq_strat = alpha_strat * torch.clamp(qv_eq_strat - q_v, min=0.0)
+    dq_strat = alpha_strat * torch.clamp(qv_eq_strat - qv_sl, min=0.0)
 
     # Upper-mesospheric sunlit Lyman-alpha H2O photolysis sink (p < 20 Pa, tau ~ 30 d)
     w_meso = torch.sigmoid((20.0 - p_pa) / 5.0) * f_sun
     qv_eq_meso = m_ratio * 1.0e-6
     tau_phot_s = 30.0 * C.SECONDS_PER_DAY
     alpha_meso = -torch.expm1(-torch.clamp(w_meso * (dt_f / tau_phot_s), 0.0, 5.0))
-    dq_meso = alpha_meso * (qv_eq_meso - (q_v + dq_strat))
+    dq_meso = alpha_meso * (qv_eq_meso - (qv_sl + dq_strat))
 
-    qv_old = torch.clamp(q_v, min=0.0)
+    qv_old = torch.clamp(qv_sl, min=0.0)
     qv_new = torch.clamp(qv_old + dq_strat + dq_meso, min=1.0e-10)
-    dq_v = qv_new - q_v
-    qn_new = torch.clamp(q_n + dq_v, min=0.0)
+    dq_v = qv_new - qv_sl
+    qn_new = torch.clamp(qn_sl + dq_v, min=0.0)
     # Isothermal constant-rho_d EOS requires theta_m scaling by r^(1/gamma_d),
     # evaluated via expm1(log1p(dr)/gamma_d) to avoid float32 ULP cancellation.
     delta_r = (float(C.RV_OVER_RD) * (qv_new - qv_old)) / (1.0 + float(C.RV_OVER_RD) * qv_old)
-    d_thm = theta_m * torch.expm1(torch.log1p(torch.clamp(delta_r, min=-0.99)) / float(C.GAMMA_D))
-    thm_new = theta_m + d_thm
+    d_thm = thm_sl * torch.expm1(torch.log1p(torch.clamp(delta_r, min=-0.99)) / float(C.GAMMA_D))
+    thm_new = thm_sl + d_thm
 
-    atmos.q_v = qv_new
-    atmos.q_n = qn_new
-    atmos.theta_m = thm_new
+    if k_ch4_bot == 0:
+        atmos.q_v = qv_new
+        atmos.q_n = qn_new
+        atmos.theta_m = thm_new
+    else:
+        q_v[sl] = qv_new
+        q_n[sl] = qn_new
+        theta_m[sl] = thm_new
 
     if crm is not None and getattr(crm, "q_v", None) is not None:
         dq_4d = dq_v.unsqueeze(-1).unsqueeze(-1)
         dth_4d = d_thm.unsqueeze(-1).unsqueeze(-1)
-        crm_qv_new = torch.clamp(crm.q_v + dq_4d, min=1.0e-10)
-        crm_dq = crm_qv_new - crm.q_v
-        crm.q_v = crm_qv_new
-        crm.q_n = torch.clamp(crm.q_n + crm_dq, min=0.0)
-        crm.theta_m = crm.theta_m + dth_4d
+        if (not crm.q_v.is_contiguous()) or crm.q_v._base is not None:
+            crm.q_v = crm.q_v.contiguous().clone()
+        if (not crm.q_n.is_contiguous()) or crm.q_n._base is not None:
+            crm.q_n = crm.q_n.contiguous().clone()
+        if (not crm.theta_m.is_contiguous()) or crm.theta_m._base is not None:
+            crm.theta_m = crm.theta_m.contiguous().clone()
+        cqv_sl = crm.q_v[sl]
+        cqn_sl = crm.q_n[sl]
+        # In-place identity q_n_old + (clamp(q_v_old + dq, 1e-10) - q_v_old) == (q_n_old - q_v_old) + q_v_new
+        # eliminates 4 full-4D [Nz, Nc, Ny, Nx] tensor allocations (~336 MB/step on Glevel 6).
+        cqn_sl.sub_(cqv_sl)
+        cqv_sl.add_(dq_4d).clamp_(min=1.0e-10)
+        cqn_sl.add_(cqv_sl).clamp_(min=0.0)
+        crm.theta_m[sl].add_(dth_4d)
 
     if sparse_crm_pool is not None and getattr(sparse_crm_pool, "crm", None) is not None:
         pool_crm = sparse_crm_pool.crm
@@ -607,8 +648,9 @@ def step_stratospheric_ch4_oxidation(
         mask_s = (slot_c >= 0).to(dtype).view(1, -1, 1, 1)
         dq_p = mask_s * dq_v[:, slot_safe].unsqueeze(-1).unsqueeze(-1)
         dth_p = mask_s * d_thm[:, slot_safe].unsqueeze(-1).unsqueeze(-1)
-        pqv_new = torch.clamp(pool_crm.q_v + dq_p, min=1.0e-10)
-        pdq = pqv_new - pool_crm.q_v
-        pool_crm.q_v = pqv_new
-        pool_crm.q_n = torch.clamp(pool_crm.q_n + pdq, min=0.0)
-        pool_crm.theta_m = pool_crm.theta_m + dth_p
+        pqv_sl = pool_crm.q_v[sl]
+        pqn_sl = pool_crm.q_n[sl]
+        pqn_sl.sub_(pqv_sl)
+        pqv_sl.add_(dq_p).clamp_(min=1.0e-10)
+        pqn_sl.add_(pqv_sl).clamp_(min=0.0)
+        pool_crm.theta_m[sl].add_(dth_p)

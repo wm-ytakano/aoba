@@ -475,7 +475,7 @@ def _land_host(n_steps: int = 12, nc: int = 240, dev: str = "cpu", seed: int = 3
     p1, ps, z = torch.full((nc,), 9.96e4), torch.full((nc,), 1.0e5), torch.full((nc,), 30.0)
     qv = rh * qsat_mixed(t_air, p1)[0]
     wind, sw, mu = 1.0 + 8.0 * u(), 350.0 * u(), torch.full((nc,), 0.5)
-    for i in range(n_steps):
+    for i in range(n_steps + 1):
         pr = torch.where(u() < 0.4, 3.0e-3 * u() ** 3, torch.zeros(nc))
         warm = (t_air > 273.0).float()
         x = [v.to(dev) for v in (pr * warm, pr * (1.0 - warm))]
@@ -484,6 +484,8 @@ def _land_host(n_steps: int = 12, nc: int = 240, dev: str = "cpu", seed: int = 3
             sfc, *[v.to(dev) for v in (wind, 0.3 * wind, t_air, qv, p1, ps, z, 0.3 * sw, 0.2 * sw, 0.3 * sw, 0.2 * sw,
                                        5.67e-8 * 0.8 * t_air**4)], *x, mu.to(dev), 300.0, 720.0, want_land_water=True,
         )
+        if i == 0:
+            continue  # the random soil profile adjusts and the host clips a few layers at their minimum water
         lw = wi.pack_land_water(
             old, land_water_stores(sfc), *x, d.land_water, d.runoff_sfc, d.runoff_total, d.runoff_ice, 720.0,
         )
@@ -800,3 +802,18 @@ def test_land_lakes_and_atmosphere_exchange_the_same_isotopes() -> None:
     assert ok.sum() > 40
     assert (gained - lost)[ok].abs().max() < 1.0e-6, (gained - lost)[ok].abs().max()
     assert (iso.x_lake_18o != x0).any() and torch.isfinite(iso.x_lake_hdo).all() and torch.isfinite(iso.x_river_hdo).all()
+
+
+def test_monthly_means_of_rivers_and_lakes() -> None:
+    iso = wi.init_water_isotope_state(torch.ones(2, 3))
+    wi.init_land_isotopes(iso, torch.full((3,), 285.0))
+    f, sums = torch.tensor([0.2, 0.0, 0.1]), {}
+    for x, q in ((-0.010, [1.0, 2.0, 0.0]), (-0.004, [3.0, 2.0, 0.0])):
+        iso.x_river_18o, iso.x_lake_18o = torch.full((3,), x), torch.full((2, 3), 2.0 * x)
+        for k, v in wi.inland_isotope_step_terms(iso, torch.tensor(q), f).items():
+            sums[k] = sums.get(k, 0.0) + v
+    out = wi.inland_isotope_means(sums, 2)
+    assert out["river_discharge_m3s"].tolist() == [2.0, 2.0, 0.0]
+    assert out["d18o_river_permil"][:2].tolist() == pytest.approx([-5.5, -7.0]) and out["d18o_river_permil"][2].isnan()
+    assert out["d18o_lake_permil"][::2].tolist() == pytest.approx([-14.0, -14.0]) and out["d18o_lake_permil"][1].isnan()
+    assert wi.inland_isotope_step_terms(iso, None, None) == {}

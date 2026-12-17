@@ -50,7 +50,7 @@ DMS_TO_SO4_YIELD: float = 0.75     # Fraction of oxidized marine DMS yielding ns
 M_SO4_KG_MOL: float = 0.09606      # Molar mass of SO4^2- [kg mol^-1]
 SO4_V_SETTLE: float = 0.0004       # Fine-mode sulfate settling speed [m s^-1]
 SO4_V_DRY: float = 0.0004          # Sulfate dry deposition velocity [m s^-1]
-SO4_WET_SCAV: float = 0.35         # Hygroscopic sulfate wet scavenging [m^2 kg^-1]
+SO4_WET_SCAV: float = 0.22         # Hygroscopic sulfate wet scavenging [m^2 kg^-1]
 
 # Wildfire BC & OC removal (fine carbonaceous smoke)
 BC_V_SETTLE: float = 0.0002        # Fine BC settling speed [m s^-1]
@@ -63,7 +63,7 @@ OC_WET_SCAV: float = 0.32          # Partially hydrophilic OC wet scavenging [m^
 
 # Dry 550 nm Mass Extinction Efficiencies [m^2 kg^-1] (Chin et al., 2002 Table 2; Kinne et al., 2006)
 # At typical marine RH = 80%, hygroscopic growth f(RH) raises effective wet MEE to ~3465 (SS), ~7220 (SO4), ~4416 (OC).
-MEE_SS_550: float = 820.0          # Dry sea salt (accumulation + coarse mode mass-weighted, Kinne et al., 2006)
+MEE_SS_550: float = 1350.0         # Dry sea salt (accumulation + coarse mode mass-weighted, Kinne et al., 2006)
 MEE_SO4_550: float = 3800.0        # Dry sulfate (hygroscopic scattering, SSA_dry ~ 0.99)
 MEE_BC_550: float = 10000.0        # Black carbon (hydrophobic, strongly absorbing, SSA ~ 0.25)
 MEE_OC_550: float = 3200.0         # Dry organic carbon / SOA (moderately hygroscopic, SSA_dry ~ 0.92)
@@ -75,7 +75,7 @@ HYGRO_GAMMA_SS: float = 0.52       # f_ss(80%) = 2.31, f_ss(90%) = 3.31, cap 4.5
 HYGRO_GAMMA_SO4: float = 0.40      # f_so4(80%) = 1.90, f_so4(90%) = 2.51, cap 3.2
 HYGRO_GAMMA_BC: float = 0.00       # Hydrophobic fresh/aged BC: f_bc = 1.0
 HYGRO_GAMMA_OC: float = 0.20       # f_oc(80%) = 1.38, f_oc(90%) = 1.58, cap 1.9
-HYGRO_MAX_SS: float = 3.2
+HYGRO_MAX_SS: float = 4.2
 HYGRO_MAX_SO4: float = 3.2
 HYGRO_MAX_BC: float = 1.0
 HYGRO_MAX_OC: float = 1.9
@@ -428,7 +428,7 @@ def compute_seasalt_and_dms_emissions(
     is_ocn = (surf_type == SURF_OCEAN).to(sst_k.dtype)
     open_ocn = is_ocn * (1.0 - torch.clamp(f_seaice, 0.0, 1.0))
     tc = torch.clamp(sst_k - 273.15, min=-2.0, max=35.0)
-    u_safe = torch.clamp(u10_ms, min=0.0, max=40.0)
+    u_safe = torch.clamp(torch.hypot(u10_ms, torch.full_like(u10_ms, 1.2)), min=0.0, max=40.0)
 
     # 1. Jaeglé et al. (2011, Eq. 4) SST-dependent sea-salt source [kg m^-2 s^-1]
     f_sst = torch.clamp(0.3 + tc * (0.1 + tc * (-0.0076 + 0.00021 * tc)), min=0.1, max=4.0)
@@ -679,19 +679,25 @@ def step_natural_aerosols_column(
             aero.aod_oc = MEE_OC_550 * (mass_c * aero.q_oc).sum(dim=0)
 
     # Prognostic hydrophobic -> hydrophilic BC aging (tau ~ 1.5 d) diluted by fresh surface + plume emissions
+    import math as _math
+
+    nz_a = int(rho_d.shape[0])
+    z_top_l = torch.cumsum(dz_c, dim=0)
+    z_bot_l = z_top_l - dz_c
+    z_rel = z_top_l - 0.5 * dz_c
+    if z_rel.ndim == 1:
+        z_rel = z_rel.unsqueeze(1)
+
     emis_bc_anthro = torch.clamp(emis_bc - emis_bc_fire, min=0.0)
     fire_loft = torch.where(plume_top_m > 0.0, emis_bc_fire, torch.zeros_like(emis_bc_fire))
     emis_bc_grd = emis_bc_anthro + (emis_bc_fire - fire_loft)
-    dq_bc_grd = torch.zeros_like(q_bc_pre)
-    dq_bc_grd[0] = (float(dt) * emis_bc_grd) / torch.clamp(mass_c_pre[0], min=1.0e-5)
+    dq_bc_grd_0 = (float(dt) * emis_bc_grd) / torch.clamp(mass_c_pre[0], min=1.0e-5)
     f_grd_src = torch.where(
         emis_bc_grd > 1.0e-30,
         (BC_FIRE_PHIL_INIT * (emis_bc_fire - fire_loft) + BC_ANTHRO_PHIL_INIT * emis_bc_anthro)
         / torch.clamp(emis_bc_grd, min=1.0e-30),
         torch.zeros_like(emis_bc_grd),
-    ).unsqueeze(0)
-    z_top_l = torch.cumsum(dz_c, dim=0)
-    z_bot_l = z_top_l - dz_c
+    )
     zp_l = torch.where(plume_top_m > 0.0, plume_top_m, torch.zeros_like(plume_top_m)).unsqueeze(0)
     dz_ov_l = torch.clamp(torch.minimum(z_top_l, zp_l) - z_bot_l, min=0.0)
     z_cov_l = torch.clamp(dz_ov_l.sum(dim=0, keepdim=True), min=1.0)
@@ -700,17 +706,16 @@ def step_natural_aerosols_column(
         (float(dt) * fire_loft.unsqueeze(0) * (dz_ov_l / z_cov_l)) / torch.clamp(mass_c_pre, min=1.0e-5),
         torch.zeros_like(q_bc_pre),
     )
-    q_bc_tot_src = q_bc_pre + dq_bc_grd + dq_bc_plume
+    q_bc_tot_src = q_bc_pre + dq_bc_plume
+    q_bc_tot_src[0] = q_bc_tot_src[0] + dq_bc_grd_0
+    f_phil_num = q_bc_pre * torch.clamp(aero.f_bc_phil, 0.0, 1.0) + dq_bc_plume * BC_FIRE_PHIL_INIT
+    f_phil_num[0] = f_phil_num[0] + dq_bc_grd_0 * f_grd_src
     f_bc_dil = torch.where(
         q_bc_tot_src > 1.0e-20,
-        (
-            q_bc_pre * torch.clamp(aero.f_bc_phil, 0.0, 1.0)
-            + dq_bc_grd * f_grd_src
-            + dq_bc_plume * BC_FIRE_PHIL_INIT
-        ) / torch.clamp(q_bc_tot_src, min=1.0e-20),
+        f_phil_num / torch.clamp(q_bc_tot_src, min=1.0e-20),
         torch.zeros_like(q_bc_pre),
     )
-    alpha_age_bc = -torch.expm1(-torch.clamp(torch.full_like(q_bc_pre, float(dt) / BC_AGE_TAU_S), min=0.0, max=20.0))
+    alpha_age_bc = float(-_math.expm1(-min(max(float(dt) / BC_AGE_TAU_S, 0.0), 20.0)))
     aero.f_bc_phil = torch.clamp(f_bc_dil + alpha_age_bc * (1.0 - f_bc_dil), 0.0, 1.0)
 
     aero.emis_ss_kgm2s = emis_ss
@@ -719,28 +724,58 @@ def step_natural_aerosols_column(
     bc_col_after = (mass_c_pre * torch.clamp(aero.q_bc, min=0.0)).sum(dim=0)
     aero.dep_bc_kgm2s = torch.clamp((bc_col_before + float(dt) * emis_bc - bc_col_after) / max(float(dt), 1.0), min=0.0)
 
-    # Convert 3D aerosol mass concentrations -> ARG00 activated CCN [m^-3] and BC INP enhancement [-]
-    ccn_3d = compute_arg00_ccn_m3(
-        rho_d=rho_d,
-        q_ss=aero.q_ss,
-        q_so4=aero.q_so4,
-        q_bc=aero.q_bc,
-        q_oc=aero.q_oc,
-        f_bc_phil=aero.f_bc_phil,
-        q_dust=q_dust_3d,
-        temp_3d=temp_3d,
-        pres_3d=pres_3d,
-        w_eff=w_eff,
-    )
-    # Represent subgrid convective cloud-base CCN lofting above the host-grid PBL (6.5 km scale height;
-    # Twomey 1959; Andreae 2009) plus free-tropospheric new-particle background nucleation floor.
-    z_rel = torch.cumsum(dz_c, dim=0) - 0.5 * dz_c
-    if z_rel.ndim == 1:
-        z_rel = z_rel.unsqueeze(1)
-    pbl_w = (z_rel <= 1200.0).to(ccn_3d.dtype)
-    ccn_pbl = (ccn_3d * pbl_w).sum(dim=0, keepdim=True) / torch.clamp(pbl_w.sum(dim=0, keepdim=True), min=1.0)
-    ccn_loft = ccn_pbl * torch.exp(-torch.clamp(z_rel / 6500.0, min=0.0, max=20.0))
-    ccn_3d_eff = torch.clamp(torch.maximum(ccn_3d, ccn_loft) + 6.0e6, min=1.2e7, max=5.0e9)
+    # Convert 3D aerosol mass concentrations -> ARG00 activated CCN [m^-3] and BC INP enhancement [-].
+    # Restrict multimodal ARG00 vapor-competition evaluation to z_bot < 22 km (above 22 km, T < 235 K /
+    # p < 40 hPa prohibits liquid cloud droplets, cutting 5-mode 3D CCN DRAM & compute by >2.2x on 90 km grids).
+    _ccn_key = (nz_a, int(dz_c.data_ptr()), tuple(dz_c.shape))
+    _ccn_hit = getattr(aero, "_k_ccn_top_cache", None)
+    if _ccn_hit is not None and _ccn_hit[0] == _ccn_key:
+        k_ccn_top = int(_ccn_hit[1])
+    else:
+        z_bot_min_k = z_bot_l.amin(dim=1) if z_bot_l.ndim == 2 else z_bot_l
+        k_ccn_top = int((z_bot_min_k < 22000.0).sum().item())
+        k_ccn_top = min(max(k_ccn_top, 1), nz_a)
+        setattr(aero, "_k_ccn_top_cache", (_ccn_key, k_ccn_top))
+
+    if k_ccn_top < nz_a:
+        sl_c = slice(0, k_ccn_top)
+        w_eff_sl = w_eff[sl_c] if (isinstance(w_eff, torch.Tensor) and w_eff.ndim == 2) else w_eff
+        ccn_lo = compute_arg00_ccn_m3(
+            rho_d=rho_d[sl_c],
+            q_ss=aero.q_ss[sl_c],
+            q_so4=aero.q_so4[sl_c],
+            q_bc=aero.q_bc[sl_c],
+            q_oc=aero.q_oc[sl_c],
+            f_bc_phil=aero.f_bc_phil[sl_c],
+            q_dust=(q_dust_3d[sl_c] if q_dust_3d is not None else None),
+            temp_3d=(temp_3d[sl_c] if temp_3d is not None else None),
+            pres_3d=(pres_3d[sl_c] if pres_3d is not None else None),
+            w_eff=w_eff_sl,
+        )
+        z_rel_lo = z_rel[sl_c]
+        pbl_w = (z_rel_lo <= 1200.0).to(ccn_lo.dtype)
+        ccn_pbl = (ccn_lo * pbl_w).sum(dim=0, keepdim=True) / torch.clamp(pbl_w.sum(dim=0, keepdim=True), min=1.0)
+        ccn_loft = ccn_pbl * torch.exp(-torch.clamp(z_rel / 6500.0, min=0.0, max=20.0))
+        ccn_3d_eff = torch.empty_like(rho_d)
+        ccn_3d_eff[sl_c] = torch.clamp(torch.maximum(ccn_lo, ccn_loft[sl_c]) + 6.0e6, min=1.2e7, max=5.0e9)
+        ccn_3d_eff[k_ccn_top:] = torch.clamp(ccn_loft[k_ccn_top:] + 6.0e6, min=1.2e7, max=5.0e9)
+    else:
+        ccn_3d = compute_arg00_ccn_m3(
+            rho_d=rho_d,
+            q_ss=aero.q_ss,
+            q_so4=aero.q_so4,
+            q_bc=aero.q_bc,
+            q_oc=aero.q_oc,
+            f_bc_phil=aero.f_bc_phil,
+            q_dust=q_dust_3d,
+            temp_3d=temp_3d,
+            pres_3d=pres_3d,
+            w_eff=w_eff,
+        )
+        pbl_w = (z_rel <= 1200.0).to(ccn_3d.dtype)
+        ccn_pbl = (ccn_3d * pbl_w).sum(dim=0, keepdim=True) / torch.clamp(pbl_w.sum(dim=0, keepdim=True), min=1.0)
+        ccn_loft = ccn_pbl * torch.exp(-torch.clamp(z_rel / 6500.0, min=0.0, max=20.0))
+        ccn_3d_eff = torch.clamp(torch.maximum(ccn_3d, ccn_loft) + 6.0e6, min=1.2e7, max=5.0e9)
     aero.ccn_aero_3d_m3 = ccn_3d_eff
     aero.ccn_aero_m3 = ccn_3d_eff[0]
     aero.inp_bc_3d = torch.clamp(aero.q_bc * 5.0e8, min=0.0, max=2.0)

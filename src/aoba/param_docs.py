@@ -359,8 +359,8 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Enable anthropogenic aerosol boundary emissions (SO2->SO4, BC, OC), automatically coupled to direct radiation, CCN, and snow BC darkening.",
     },
     "anthro_aerosol_scenario": {
-        "ja": "人為エアロゾル排出シナリオ（'historical' / 'ssp119' / 'ssp245' / 'ssp585' / 'co2_coupled' / 'constant_2020'）。",
-        "en": "Anthropogenic aerosol emission scenario ('historical', 'ssp119', 'ssp245', 'ssp585', 'co2_coupled', or 'constant_2020').",
+        "ja": "人為エアロゾル排出シナリオ（'historical' / 'ssp119' / 'ssp245' / 'ssp585' / 'co2_coupled' / 'constant_1850' / 'constant_2020'）。",
+        "en": "Anthropogenic aerosol emission scenario ('historical', 'ssp119', 'ssp245', 'ssp585', 'co2_coupled', 'constant_1850', or 'constant_2020').",
     },
     "anthro_aerosol_path": {
         "ja": "独自の人為エアロゾル排出境界ファイル（地域別 CSV または 2D 緯度経度格子 NPZ）。空欄時は同梱 CMIP7/CEDS データベースを使用。",
@@ -427,16 +427,16 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Enable anthropogenic atmospheric reactive-N (NOx + NH3) deposition into terrestrial C-N and marine BGC cycles.",
     },
     "cmip_experiment_id": {
-        "ja": "CMIP7 CV 準拠の実験識別子（'piControl' / 'historical' / '1pctCO2' / 'abrupt-4xCO2' / 'amip' 等）。",
-        "en": "CMIP7 Controlled Vocabulary experiment_id metadata ('piControl', 'historical', '1pctCO2', 'abrupt-4xCO2', 'amip', etc.).",
+        "ja": "CMIP7 CV 準拠の実験識別子（'piControl-spinup' / 'piControl' / 'historical' / '1pctCO2' / 'abrupt-4xCO2' / 'amip' 等）。",
+        "en": "CMIP7 Controlled Vocabulary experiment_id metadata ('piControl-spinup', 'piControl', 'historical', '1pctCO2', 'abrupt-4xCO2', 'amip', etc.).",
     },
     "cmip_variant_label": {
         "ja": "CMIP7 アンサンブル識別子 variant_label（既定 'r1i1p1f1'）。",
         "en": "CMIP7 ensemble variant_label metadata (default 'r1i1p1f1').",
     },
     "cmip_parent_experiment_id": {
-        "ja": "親実験の experiment_id（既定 'piControl'、AMIP 等は 'no parent'）。",
-        "en": "Parent experiment_id metadata (default 'piControl'; 'no parent' for AMIP).",
+        "ja": "親実験の experiment_id（既定 'piControl'、スピンアップ・AMIP 等は 'no parent'）。",
+        "en": "Parent experiment_id metadata (default 'piControl'; 'no parent' for initial spinup or AMIP).",
     },
     "cmip_branch_time_in_parent": {
         "ja": "親実験からの分岐時刻 branch_time_in_parent [days]（既定 0.0）。",
@@ -487,8 +487,8 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Enable stratospheric volcanic SO₂ → H₂SO₄ aerosol life cycle coupled to SW/LW radiation and heterogeneous O₃ loss.",
     },
     "volcanic_mode": {
-        "ja": "火山噴火強制モード（pulse: 単発噴火パルス / cmip7_historical: CMIP7 v2.2.1 歴史噴火カタログ 1750–2023 / csv: 独自CSV）。",
-        "en": "Volcanic eruption forcing mode (pulse: single pulse / cmip7_historical: bundled CMIP7 v2.2.1 1750-2023 catalog / csv: custom CSV).",
+        "ja": "火山噴火強制モード（pulse: 単発噴火パルス / cmip7_historical: CMIP7 v2.2.1 歴史噴火カタログ 1750–2023 / cmip7_background: CMIP7 1850–2021平均 定常背景 SAOD=0.0135 / csv: 独自CSV）。",
+        "en": "Volcanic eruption forcing mode (pulse: single pulse / cmip7_historical: bundled CMIP7 v2.2.1 1750-2023 catalog / cmip7_background: CMIP7 1850-2021 mean steady SAOD=0.0135 / csv: custom CSV).",
     },
     "volcanic_csv_path": {
         "ja": "独自火山噴火カタログ CSV パス（decimal_year または year/month/day, lat_deg, so2_tg 列; volcanic_mode='csv' 時）。",
@@ -1055,7 +1055,7 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "hd_enzyme": {"ja": "高温での光合成酵素失活エネルギー H_d [J mol⁻¹]（200000）。熱ストレス上限を規定。", "en": "High-temperature enzyme deactivation energy H_d [J mol⁻¹] (200000)."},
     "b_resp_ren": {"ja": "Ren et al. 普遍的葉暗呼吸比 R_d25 / V_cmax25 [-]（0.018）。", "en": "Universal leaf dark respiration ratio R_d25 / V_cmax25 [-] (0.018)."},
     "leaf_scat_vis": {"ja": "個葉の可視域 (PAR) 散乱係数 ω_vis [-]（0.15）。樹冠 2 ストリームアルベドに使用。", "en": "Single-leaf visible (PAR) scattering coefficient ω_vis [-] (0.15)."},
-    "leaf_scat_nir": {"ja": "個葉の近赤外域 (NIR) 散乱係数 ω_nir [-]（0.80）。植生の高い近赤外反射を生む。", "en": "Single-leaf near-infrared scattering coefficient ω_nir [-] (0.80)."},
+    "leaf_scat_nir": {"ja": "短波第2帯 (0.7–5.0 μm) 全体での個葉＋枝幹の近赤外・短波赤外散乱係数 ω_nir [-]（0.66）。樹冠アルベドの観測整合と砂漠–植生コントラストを規定。", "en": "Flux-weighted leaf and stem SW2 (0.7–5.0 μm) near-IR/SWIR scattering coefficient ω_nir [-] (0.66)."},
     "kd_prime_par": {"ja": "散乱を考慮した散乱光 PAR の樹冠消散係数 k'_d [-]（0.719）。", "en": "Diffuse PAR canopy extinction coefficient k'_d [-] including leaf scattering (0.719)."},
     "rho_cd_par": {"ja": "厚い樹冠での散乱光 PAR 反射率 ρ_cd [-]（0.036）。", "en": "Deep-canopy diffuse PAR reflectance ρ_cd [-] (0.036)."},
     "z_foliage_cost": {
@@ -1068,14 +1068,14 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "光合成順化（Vcmax25/Jmax25 最適再調整）の日次 EMA 係数 [-]（0.067 ≈ 15 日時定数）。",
         "en": "Daily EMA acclimation rate [-] for photosynthetic enzyme adjustment (0.067 ≈ 15-day memory).",
     },
-    "evg_cost_ratio_base": {"ja": "温暖気候での常緑葉対落葉葉の相対建設コスト比 [-]（1.35）。", "en": "Warm-climate evergreen-to-deciduous leaf construction cost ratio [-] (1.35)."},
-    "evg_cost_ratio_cold": {"ja": "寒冷気候での針葉樹（常緑）コスト優位係数 [-]（0.55）。北方針葉樹林の自律出現に寄与。", "en": "Cold-climate evergreen needleleaf cost advantage factor [-] (0.55) enabling emergent boreal forests."},
-    "evg_cold_eff_penalty": {"ja": "低温下での常緑葉光合成効率ペナルティ係数 [-]（0.08）。", "en": "Cold-season photosynthetic efficiency penalty [-] for evergreen foliage (0.08)."},
+    "evg_cost_ratio_base": {"ja": "温暖気候での常緑葉対落葉葉の相対建設コスト比 [-]（1.31）。", "en": "Warm-climate evergreen-to-deciduous leaf construction cost ratio [-] (1.31)."},
+    "evg_cost_ratio_cold": {"ja": "寒冷気候での針葉樹（常緑）コスト優位係数 [-]（0.25）。北方針葉樹林の自律出現に寄与。", "en": "Cold-climate evergreen needleleaf cost advantage factor [-] (0.25) enabling emergent boreal forests."},
+    "evg_cold_eff_penalty": {"ja": "低温下での常緑葉光合成効率ペナルティ係数 [-]（0.11）。", "en": "Cold-season photosynthetic efficiency penalty [-] for evergreen foliage (0.11)."},
     "leaf_aging_b_yr": {"ja": "葉齢進行に伴う光合成能力低下スケール [yr]（15.0）。", "en": "Leaf-aging photosynthetic decline timescale [yr] (15.0)."},
-    "decid_flush_days": {"ja": "落葉樹が春に展葉・展開完了するまでの日数 [日]（25.0 日）。", "en": "Spring leaf-flush duration [days] for deciduous phenology (25.0 days)."},
-    "evg_offseason_resp25": {"ja": "非成長期（冬・乾季）における常緑葉の維持呼吸コスト基準値 [mol C m⁻² yr⁻¹]（11.0）。", "en": "Off-season baseline maintenance respiration cost [mol C m⁻² yr⁻¹] for evergreen foliage (11.0)."},
-    "evg_frost_crit_k": {"ja": "常緑樹が深刻な凍害コストを受ける臨界最低気温 [K]（233.15 K = -40 °C）。シベリア落葉針葉樹帯の境界。", "en": "Critical extreme-frost threshold [K] (233.15 K = -40 °C) favoring cold-deciduous taiga over evergreens."},
-    "evg_frost_cost": {"ja": "極寒凍害ペナルティの強度係数 [mol C m⁻² yr⁻¹]（10.0）。", "en": "Strength coefficient [mol C m⁻² yr⁻¹] of extreme-frost damage cost on evergreen foliage (10.0)."},
+    "decid_flush_days": {"ja": "落葉樹が春に展葉・展開完了するまでの日数 [日]（27.0 日）。", "en": "Spring leaf-flush duration [days] for deciduous phenology (27.0 days)."},
+    "evg_offseason_resp25": {"ja": "非成長期（冬・乾季）における常緑葉の維持呼吸コスト基準値 [mol C m⁻² yr⁻¹]（13.8）。", "en": "Off-season baseline maintenance respiration cost [mol C m⁻² yr⁻¹] for evergreen foliage (13.8)."},
+    "evg_frost_crit_k": {"ja": "常緑樹が深刻な凍害コストを受ける臨界最低気温 [K]（234.15 K = -39 °C）。シベリア落葉針葉樹帯の境界。", "en": "Critical extreme-frost threshold [K] (234.15 K = -39 °C) favoring cold-deciduous taiga over evergreens."},
+    "evg_frost_cost": {"ja": "極寒凍害ペナルティの強度係数 [mol C m⁻² yr⁻¹]（8.5）。", "en": "Strength coefficient [mol C m⁻² yr⁻¹] of extreme-frost damage cost on evergreen foliage (8.5)."},
 
     # =========================================================================
     # [ocean_ekman] (18)
@@ -1088,7 +1088,7 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "tau_sw_drag_days": {"ja": "1.5層浅水海洋の地衡流運動量減衰時定数 [日]（180.0 日）。", "en": "Linear drag timescale [days] (180.0 days) damping geostrophic currents in 1.5-layer ocean."},
     "enable_shallow_water_ocn": {"ja": "1.5層エクマン海洋で浅水波動力学（傾圧ロスビー・ケルビン波）を有効化する。", "en": "Enable 1.5-layer shallow-water baroclinic wave dynamics in 'ekman_sw' ocean mode."},
     "kappa_gm": {"ja": "3D OGCM の Gent–McWilliams (1990) 等密度面平坦化渦輸送係数 κ_GM [m² s⁻¹]（既定 500）。", "en": "Gent–McWilliams (1990) isopycnal thickness diffusivity κ_GM [m² s⁻¹] (default 500) in 3D OGCM."},
-    "kappa_redi_horiz": {"ja": "3D OGCM の Redi (1982) 等密度面トレーサ拡散係数 κ_Redi [m² s⁻¹]（既定 500）。", "en": "Redi (1982) along-isopycnal tracer diffusivity κ_Redi [m² s⁻¹] (default 500) in 3D OGCM."},
+    "kappa_redi_horiz": {"ja": "3D OGCM の Redi (1982) 等密度面トレーサ拡散係数 κ_Redi [m² s⁻¹]（既定 900）。", "en": "Redi (1982) along-isopycnal tracer diffusivity κ_Redi [m² s⁻¹] (default 900) in 3D OGCM."},
     "enable_full_redi": {"ja": "完全な等密度面回転拡散テンソル (Redi) を有効化する（false で水平拡散近似）。", "en": "Enable full rotated isopycnal Redi diffusion tensor in 3D OGCM (false = horizontal fallback)."},
     "kpp_ri_crit": {"ja": "KPP 海洋境界層深さ (MLD) を決める臨界バルクリチャードソン数 Ri_c [-]（既定 0.30）。", "en": "Critical bulk Richardson number Ri_c [-] (0.30) determining KPP ocean mixed-layer depth."},
     "kpp_cs_nonlocal": {"ja": "KPP 不安定成層時の非局所対流輸送係数 c_s [-]（6.33; Large et al., 1994）。", "en": "KPP convective non-local transport coefficient c_s [-] (6.33; Large et al., 1994)."},
@@ -1113,7 +1113,7 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "ngwd_front_launch_hpa": {"ja": "前線重力波の発射高度気圧面 [hPa]（600 hPa）。", "en": "Launch pressure level [hPa] (600 hPa) for frontal non-orographic gravity waves."},
     "ngwd_front_tau0": {"ja": "前線重力波の基準運動量フラックス τ₀ [Pa]（1.5×10⁻³）。", "en": "Reference momentum flux τ₀ [Pa] (1.5e-3) for frontal gravity waves."},
     "ngwd_front_cw": {"ja": "前線重力波スペクトルの代表位相速度幅 c_w [m s⁻¹]（30.0）。", "en": "Characteristic phase-speed spectral width c_w [m s⁻¹] (30.0) for frontal GWD."},
-    "ngwd_front_eff": {"ja": "前線重力波の砕波運動量付与効率 [-]（0.10）。", "en": "Efficiency factor [-] (0.10) scaling frontal GWD momentum deposition."},
+    "ngwd_front_eff": {"ja": "前線重力波の砕波運動量付与効率 [-]（0.28）。", "en": "Efficiency factor [-] (0.28) scaling frontal GWD momentum deposition."},
     "ngwd_conv_tau0": {"ja": "対流起源重力波の基準運動量フラックス τ₀ [Pa]（2.0×10⁻³）。赤道 QBO 駆動に重要。", "en": "Reference momentum flux τ₀ [Pa] (2e-3) for convective gravity waves driving tropical QBO."},
     "ngwd_conv_qref": {"ja": "対流重力波強度を規格化する基準非断熱加熱率 Q_ref [K s⁻¹]（2×10⁻⁴）。", "en": "Reference convective heating scale Q_ref [K s⁻¹] (2e-4) normalizing convective GWD."},
     "ngwd_conv_eff": {"ja": "対流重力波の砕波運動量付与効率 [-]（0.25）。", "en": "Efficiency factor [-] (0.25) scaling convective GWD momentum deposition."},
@@ -1152,12 +1152,12 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     # =========================================================================
     "seasalt_c0": {"ja": "砕波海塩エアロゾル放出フラックス基準係数 [kg m⁻² s⁻¹ (m s⁻¹)⁻³·⁴¹]（2.5×10⁻¹³）。", "en": "Sea-spray salt mass flux prefactor [kg m⁻² s⁻¹ (m s⁻¹)^-3.41] (2.5e-13)."},
     "dms_to_so4_yield": {"ja": "海洋 DMS 酸化から非海塩硫酸塩 (nss-SO₄) へのモル変換収率 [-]（0.45）。", "en": "Molar conversion yield [-] (0.45) from marine DMS oxidation to nss-sulfate aerosol."},
-    "mee_ss_550": {"ja": "乾燥海塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（325.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (325.0) for sea-salt aerosol."},
+    "mee_ss_550": {"ja": "乾燥海塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（1350.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (1350.0) for sea-salt aerosol."},
     "mee_so4_550": {"ja": "乾燥硫酸塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（3800.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (3800.0) for sulfate aerosol."},
     "mee_bc_550": {"ja": "黒色炭素 (BC) エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（10000.0）。", "en": "550 nm mass extinction efficiency [m² kg⁻¹] (10000.0) for black carbon aerosol."},
     "mee_oc_550": {"ja": "乾燥有機炭素 (OC / SOA) の 550 nm 質量消散効率 [m² kg⁻¹]（3200.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (3200.0) for organic carbon and SOA."},
     "seasalt_wet_scav": {"ja": "海塩エアロゾルの雲下降水洗浄係数 [m² kg⁻¹]（0.80）。", "en": "Wet scavenging coefficient [m² kg⁻¹] (0.80) for sea-salt aerosol."},
-    "so4_wet_scav": {"ja": "硫酸塩エアロゾルの吸湿性降水除去係数 [m² kg⁻¹]（0.60）。", "en": "Precipitation wet scavenging coefficient [m² kg⁻¹] (0.60) for sulfate aerosol."},
+    "so4_wet_scav": {"ja": "硫酸塩エアロゾルの吸湿性降水除去係数 [m² kg⁻¹]（0.22）。", "en": "Precipitation wet scavenging coefficient [m² kg⁻¹] (0.22) for sulfate aerosol."},
     "bc_wet_scav": {"ja": "黒色炭素 (BC) エアロゾルの湿性沈着係数 [m² kg⁻¹]（0.30）。", "en": "Wet scavenging coefficient [m² kg⁻¹] (0.30) for black carbon aerosol."},
     "oc_wet_scav": {"ja": "有機炭素 (OC) エアロゾルの湿性沈着係数 [m² kg⁻¹]（0.50）。", "en": "Wet scavenging coefficient [m² kg⁻¹] (0.50) for organic carbon aerosol."},
 
@@ -1177,13 +1177,13 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     # [ocean_bgc] (9)
     # =========================================================================
     "flexpft_mu_max_d": {"ja": "海洋植物プランクトン群集の基準温度最大潜在成長速度 μ_max [d⁻¹]（1.4）。", "en": "Community potential maximum phytoplankton growth rate μ_max [d⁻¹] (1.4) in FlexPFT."},
-    "det_remin_d": {"ja": "沈降有機物デトリタスの基準水温再無機化速度 [d⁻¹]（0.12）。栄養塩鉛直勾配を決定。", "en": "Particulate organic detritus remineralization rate [d⁻¹] (0.12) at T_ref."},
-    "det_w_sink_m_d": {"ja": "沈降性デトリタスの重力沈降速度 w_sink [m d⁻¹]（15.0）。深海生物炭素ポンプ輸送深度を支配。", "en": "Gravitational sinking speed [m d⁻¹] (15.0) of marine organic detritus controlling export depth."},
+    "det_remin_d": {"ja": "沈降有機物デトリタスの基準水温再無機化速度 [d⁻¹]（0.105）。栄養塩鉛直勾配を決定。", "en": "Particulate organic detritus remineralization rate [d⁻¹] (0.105) at T_ref."},
+    "det_w_sink_m_d": {"ja": "沈降性デトリタスの重力沈降速度 w_sink [m d⁻¹]（22.0）。深海生物炭素ポンプ輸送深度を支配。", "en": "Gravitational sinking speed [m d⁻¹] (22.0) of marine organic detritus controlling export depth."},
     "rain_ratio_caco3": {"ja": "有光層底 (100 m) における有機炭素輸出に対する炭酸カルシウム CaCO₃ 降雨比 [-]（0.07）。", "en": "CaCO₃-to-POC export rain ratio [-] (0.07) across the 100 m export horizon."},
     "o2_suboxic_mmol": {"ja": "酸素極小層 (OMZ) 脱窒が立ち上がる貧酸素閾値 [mmol O₂ m⁻³]（20.0）。", "en": "Hypoxic oxygen threshold [mmol O₂ m⁻³] (20.0) initiating water-column denitrification."},
     "n2fix_max_mmol_m3_d": {"ja": "高温・低硝酸域における表層海洋窒素固定菌の最大固定速度 [mmol N m⁻³ d⁻¹]（0.012）。", "en": "Maximum warm-oligotrophic marine diazotroph N₂ fixation rate [mmol N m⁻³ d⁻¹] (0.012)."},
     "no3_global_mean": {"ja": "海洋 BGC 初期場における全球平均溶存硝酸塩濃度 [mmol N m⁻³]（30.5）。", "en": "Initial global mean oceanic dissolved nitrate concentration [mmol N m⁻³] (30.5)."},
-    "dic_global_mean": {"ja": "海洋 BGC 初期場における体積濃度基準の全球平均溶存無機炭素 (DIC) 濃度 [mmol C m⁻³]（2311.0）。", "en": "Initial global mean oceanic volumetric dissolved inorganic carbon (DIC) [mmol C m⁻³] (2311.0)."},
+    "dic_global_mean": {"ja": "海洋 BGC 初期場における体積濃度基準の全球平均溶存無機炭素 (DIC) 濃度 [mmol C m⁻³]（2250.0）。", "en": "Initial global mean oceanic volumetric dissolved inorganic carbon (DIC) [mmol C m⁻³] (2250.0)."},
     "alk_global_mean": {"ja": "海洋 BGC 初期場における体積濃度基準の全球平均全アルカリ度 (Alk) 濃度 [mmol eq m⁻³]（2424.0）。", "en": "Initial global mean oceanic volumetric total alkalinity (Alk) [mmol eq m⁻³] (2424.0)."},
 
     # =========================================================================

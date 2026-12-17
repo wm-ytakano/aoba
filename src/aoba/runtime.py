@@ -105,16 +105,26 @@ def get_cache_dir(subdir: str | None = None) -> Path:
     return target
 
 
+def _has_all_earth2014_layers(d: Path) -> bool:
+    return d.is_dir() and all((d / f"Earth2014.{layer}.5min.geod.bin").is_file() for layer in EARTH2014_REQUIRED_LAYERS)
+
+
 def resolve_earth2014_dir(earth2014_dir: str | Path | None = None) -> Path:
     """Resolve `earth2014_dir` cleanly relative to repo root / `AOBA_DATA_DIR`."""
     default_dir = get_data_dir() / "boundary" / "earth2014_5min"
     if earth2014_dir is None or str(earth2014_dir).strip() == "":
         return default_dir
     p = Path(earth2014_dir).expanduser()
-    if p.is_absolute() or p.exists():
+    if p.is_absolute() or _has_all_earth2014_layers(p):
         return p
     repo_rel = Path(__file__).resolve().parents[2] / p
-    return repo_rel if (repo_rel.exists() or str(p) == "data/boundary/earth2014_5min") else default_dir
+    if _has_all_earth2014_layers(repo_rel):
+        return repo_rel
+    if str(p) == "data/boundary/earth2014_5min":
+        if _has_all_earth2014_layers(default_dir) or os.environ.get("AOBA_DATA_DIR", "").strip() != "":
+            return default_dir
+        return repo_rel
+    return default_dir
 
 
 def _download_file(url: str, dst: Path, *, prefer_wget: bool = False) -> None:
@@ -604,6 +614,7 @@ _CUDA_AUX_STREAMS: dict[tuple[int, str], object] = {}
 _CUDA_HIGHRES_STREAMING_DEVS: set[int] = set()
 HIGHRES_3D_ELEMS_THRESHOLD: int = 20_000_000
 _OUTER_CG_TLS = threading.local()
+_PREP_CG_TLS = threading.local()
 
 
 def configure_highres_device_policy(
@@ -685,6 +696,32 @@ class outer_cuda_graph_region:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         _OUTER_CG_TLS.depth = max(_cg_outer_depth() - 1, 0)
+
+
+def _cg_prep_depth() -> int:
+    return int(getattr(_PREP_CG_TLS, "depth", 0))
+
+
+class cuda_graph_capture_prep_region:
+    """Signal pre-capture warmup runs on the capture stream so static-shape paths pre-populate caches."""
+
+    def __enter__(self) -> None:
+        _PREP_CG_TLS.depth = _cg_prep_depth() + 1
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _PREP_CG_TLS.depth = max(_cg_prep_depth() - 1, 0)
+
+
+def is_in_cuda_graph_capture_or_prep(device: torch.device | torch.Tensor | str | None) -> bool:
+    """Return True when `device` is inside CUDA stream capture, outer super-graph, or capture-prep warmup."""
+    if device is None:
+        return False
+    if isinstance(device, torch.Tensor):
+        device = device.device
+    dev_type = device.type if isinstance(device, torch.device) else str(device).split(":")[0]
+    if dev_type != "cuda" or not torch.cuda.is_available():
+        return False
+    return bool(torch.cuda.is_current_stream_capturing() or _cg_outer_depth() > 0 or _cg_prep_depth() > 0)
 
 
 def clear_cuda_graph_cache(device_index: int | None = None) -> None:
@@ -879,7 +916,7 @@ def run_cuda_graph_cached(
                     torch.cuda.synchronize(dev_idx)
                     cap_stream = torch.cuda.Stream(device=dev_idx)
                     cap_stream.wait_stream(torch.cuda.current_stream(device=dev_idx))
-                    with torch.cuda.stream(cap_stream):
+                    with torch.cuda.stream(cap_stream), cuda_graph_capture_prep_region():
                         if suppress_inner_graphs:
                             with outer_cuda_graph_region():
                                 _tmp_in = [t.clone() for t in static_in]
