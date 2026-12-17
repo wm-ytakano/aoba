@@ -8672,6 +8672,7 @@ def step_aoba_model(
                     ),
                     downstream_idx=downstream_iso_i,
                     dq_chem=dq_chem_iso_i,
+                    t_ocean=toc_c_i,
                 )
 
             out_l: list[torch.Tensor] = [
@@ -9444,6 +9445,7 @@ def step_aoba_model(
                 ),
                 downstream_idx=downstream_iso,
                 dq_chem=dq_chem_iso,
+                t_ocean=sfc.t_ocean_ml,
             )
 
     # 8b-3. Silicate Weathering Thermostat -> Ocean BGC & Prognostic CO2 (shared across Super-Graph & eager)

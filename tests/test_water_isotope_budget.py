@@ -859,3 +859,119 @@ def test_step_applies_chemistry_after_the_water_fluxes(surf: int) -> None:
         ref = wi._chemical_water_isotopes(q_b, c["q_n"], c2["q_n"], 1.0e-3 * d)
         assert (q_c - ref).abs().max() < 1.0e-15
     assert (iso.d18o_precip_permil - base.d18o_precip_permil).abs().max() == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Sea ice
+# ---------------------------------------------------------------------------
+def _seaice_host(dev: str = "cpu", nc: int = 96, seed: int = 7):
+    """One host surface step over sea ice of varied snow cover; returns the planes and the host's own snow budget."""
+    from aoba.surface import init_surface_state, land_water_stores, step_surface
+    from aoba.thermodynamics import qsat_mixed
+
+    g = torch.Generator().manual_seed(seed)
+    u = lambda: torch.rand(nc, generator=g)  # noqa: E731
+    surf = torch.full((nc,), SURF_OCEAN, dtype=torch.int64)
+    sfc = init_surface_state(surf.to(dev), t_init=271.3)
+    sfc.m_seaice = (900.0 * (0.5 + u())).to(dev)
+    sfc.swe_seaice = torch.where(u() < 0.35, 1.0e-3 * u(), 40.0 * u()).to(dev)  # some ice is almost bare
+    sfc.t_seaice = (248.0 + 15.0 * u()).to(dev)
+    if sfc.t_seaice_layers is not None:
+        sfc.t_seaice_layers = sfc.t_seaice.unsqueeze(0).repeat(3, 1)
+    t_air = 245.0 + 20.0 * u()
+    p1, ps, z = torch.full((nc,), 9.96e4), torch.full((nc,), 1.0e5), torch.full((nc,), 30.0)
+    qv = (0.4 + 0.75 * u()) * qsat_mixed(t_air, p1)[0]  # sublimation and frost
+    wind, mu = 1.0 + 12.0 * u(), torch.full((nc,), 0.3)
+    snow = torch.where(u() < 0.5, 4.0e-4 * u(), torch.zeros(nc))
+    swe_old, old = sfc.swe_seaice.clone(), land_water_stores(sfc)
+    d = step_surface(
+        sfc, *[v.to(dev) for v in (wind, 0.2 * wind, t_air, qv, p1, ps, z, 20.0 + 0 * u(), 10.0 + 0 * u(), 20.0 + 0 * u(),
+                                   10.0 + 0 * u(), 5.67e-8 * 0.75 * t_air**4, torch.zeros(nc), snow)], mu.to(dev), 300.0,
+        720.0, want_land_water=True,
+    )
+    lw = wi.pack_land_water(
+        old, land_water_stores(sfc), torch.zeros(nc, device=dev), snow.to(dev), d.land_water, d.runoff_sfc,
+        d.runoff_total, d.runoff_ice, 720.0,
+    )
+    return lw, d, swe_old, sfc.swe_seaice.clone(), snow.to(dev), t_air.to(dev)
+
+
+def test_seaice_sublimation_split_matches_the_host_snow_budget() -> None:
+    """Snow on sea ice changes by snowfall, frost and the sublimation attributed to it, and by nothing else here."""
+    lw, d, swe_old, swe_new, snow, _ = _seaice_host()
+    f = lw[2 * wi.N_LAND_STORES:]
+    ns = wi.N_SOIL_LAYERS
+    e_snow, e_bare, frost = f[9 + ns], f[10 + ns], f[11 + ns]
+    f_ice = d.f_seaice
+    assert int((e_snow > 0).sum()) > 10 and int((e_bare > 0).sum()) > 3 and int((frost > 0).sum()) > 3
+    budget = swe_new - swe_old - (f_ice * snow * 720.0 - e_snow + frost)
+    assert budget.abs().max() < 2.0e-4  # [kg m^-2], single-precision host stores
+    assert (swe_new[e_bare > 0] < 1.0e-6).all()  # bare ice sublimates only where the snow is gone
+    assert ((e_snow + e_bare - frost) - d.evap * 720.0 <= 1.0e-5 + 1.0e-3 * (1.0 - f_ice)).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_seaice_water_planes_match_between_gpu_and_cpu() -> None:
+    a, b = _seaice_host("cpu")[0], _seaice_host("cuda")[0].cpu()
+    n0 = 2 * wi.N_LAND_STORES + 9 + wi.N_SOIL_LAYERS
+    assert (a[n0:n0 + 3] - b[n0:n0 + 3]).abs().max() < 1.0e-5  # [kg m^-2]
+
+
+def test_sublimating_sea_ice_gives_up_the_ratio_it_holds() -> None:
+    """Over full ice cover the column gains exactly snow and ice at their own ratios, frost at equilibrium."""
+    nc = 64
+    c = _columns(nc, seed=8, cold=40.0)
+    dm = c["rho_d"] * c["dz_c"]
+    g = torch.Generator().manual_seed(9)
+    u = lambda: torch.rand(nc, generator=g, dtype=torch.float64)  # noqa: E731
+    lw = torch.zeros(len(wi.LAND_WATER_PLANES), nc, dtype=torch.float64)
+    n0 = 2 * wi.N_LAND_STORES + 9 + wi.N_SOIL_LAYERS
+    e_snow, e_bare = 0.05 * u() * (u() < 0.7), 0.02 * u() * (u() < 0.3)
+    frost = torch.where((e_snow + e_bare) == 0.0, 0.01 * u(), torch.zeros(nc))
+    t_ice = 240.0 + 20.0 * u()
+    lw[n0], lw[n0 + 1], lw[n0 + 2], lw[n0 + 3] = e_snow, e_bare, frost, frost * t_ice
+    evap = (e_snow + e_bare - frost) / 720.0  # no open water
+    c["q_n"] = c["qn_old"].clone()
+    c["q_n"][0] += evap * 720.0 / dm[0]
+    iso = wi.init_water_isotope_state(c["qn_old"])
+    iso.q_n_18o, iso.q_n_hdo = c["q_n_18o"].clone(), c["q_n_hdo"].clone()
+    wi.init_land_isotopes(iso, c["t_sfc"])
+    iso.d18o_snow_permil = -30.0 + 20.0 * u()
+    zero = torch.zeros(nc, dtype=torch.float64)
+    wi.step_water_isotopes(
+        iso, c["q_n"], c["temp_c"], c["rho_d"], c["dz_c"], torch.full((nc,), SURF_OCEAN, dtype=torch.int32), c["t_sfc"],
+        evap, zero, zero, 720.0, rh_sfc=c["rh"], u10_cell=c["u10"], lai_cell=c["lai"], qn_old=c["qn_old"],
+        land_water=lw, h_land=c["rh"], t_ocean=torch.full((nc,), 271.3, dtype=torch.float64),
+    )
+    gained = ((iso.q_n_18o - c["q_n_18o"]) * dm).sum(0) - evap * 720.0
+    x0 = iso.q_n_18o[0] / c["q_n"][0] - 1.0
+    a_fr = wi.equilibrium_fractionation_factors(t_ice)[0]
+    expect = e_snow * 1.0e-3 * iso.d18o_snow_permil + e_bare * wi.EPS_SEAICE_18O - frost * (a_fr * (1.0 + x0) - 1.0)
+    assert (e_snow > 0).sum() > 20 and (frost > 0).sum() > 5
+    assert (gained - expect).abs().max() < 1.0e-12
+
+
+def test_sea_ice_preserves_a_uniform_ratio_without_fractionation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wi, "equilibrium_fractionation_factors", lambda t: (torch.ones_like(t),) * 4)
+    for name in ("KAPPA_DROP_18O", "KAPPA_DROP_HDO", "K_KIN_18O_SOIL", "EPS_SEAICE_18O", "EPS_SEAICE_HDO"):
+        monkeypatch.setattr(wi, name, 0.0 if name.startswith(("K_KIN", "EPS")) else 1.0)
+    monkeypatch.setattr(wi, "_k18_open_water", lambda u10, like: torch.zeros_like(like))
+    lw, d, *_ = _seaice_host()
+    nc = lw.shape[1]
+    c = _columns(nc, seed=10, cold=40.0)
+    dm = c["rho_d"] * c["dz_c"]
+    evap = torch.maximum(d.evap.double(), -0.2 * c["qn_old"][0] * dm[0] / 720.0)
+    c["q_n"] = c["qn_old"].clone()
+    c["q_n"][0] += evap * 720.0 / dm[0]
+    iso = wi.init_water_isotope_state(c["qn_old"])
+    iso.q_n_18o, iso.q_n_hdo = c["qn_old"].clone(), c["qn_old"].clone()
+    wi.init_land_isotopes(iso, c["t_sfc"])
+    iso.x_land_18o.zero_()
+    iso.d18o_snow_permil = torch.zeros(nc, dtype=torch.float64)
+    zero = torch.zeros(nc, dtype=torch.float64)
+    wi.step_water_isotopes(
+        iso, c["q_n"], c["temp_c"], c["rho_d"], c["dz_c"], torch.full((nc,), SURF_OCEAN, dtype=torch.int32), c["t_sfc"],
+        evap, zero, zero, 720.0, rh_sfc=c["rh"], u10_cell=c["u10"], lai_cell=c["lai"], qn_old=c["qn_old"],
+        land_water=lw.double(), h_land=c["rh"], t_ocean=torch.full((nc,), 271.3, dtype=torch.float64),
+    )
+    assert (iso.q_n_18o / c["q_n"] - 1.0).abs().max() < 1.0e-12

@@ -6460,7 +6460,7 @@ kernel void surface_ocean_seaice_post_col(
     device const float* bc_snow_in      [[buffer(18)]],
     device const float* dust_snow_in    [[buffer(19)]],
     device const float* t_si_layers_in  [[buffer(20)]],  // [3, N] sea-ice interior layer T
-    device float* ocn_out               [[buffer(21)]],  // [13, N]
+    device float* ocn_out               [[buffer(21)]],  // [14, N]
     constant ulong4& u_dim              [[buffer(22)]],  // [n_tot, has_imp, has_layers, aux_flags]
     constant float4& f_p0               [[buffer(23)]],  // [dt, emiss_ocn, sig, t_freeze]
     constant float4& f_p1               [[buffer(24)]],  // [t_freeze_ocn, l_v0, l_s0, l_f0]
@@ -6735,6 +6735,7 @@ kernel void surface_ocean_seaice_post_col(
     float drain_fac = exp(-max(dt, 1.0f) / tau_drain);
     float fp_next = (m_si_next > 1.0e-6f) ? clamp(fp0 * drain_fac + df_melt, 0.0f, pond_cap) : 0.0f;
     ocn_out[12u * N + i] = fp_next;
+    ocn_out[13u * N + i] = f_ice * subl_si;  // sublimation (frost if negative) on the ice share of the cell
 }
 
 // =========================================================================
@@ -13377,10 +13378,11 @@ def run_surface_ocean_seaice_post_metal(
     return_f_pond: bool = False,
     u_star_ocean: torch.Tensor | None = None,
     c_h_ice_ocn: float = 0.0012,
+    return_subl: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     orig_shape = t_ocean_ml.shape
     n_tot = int(t_ocean_ml.numel())
-    ocn_out = torch.empty((13, n_tot), device=t_ocean_ml.device, dtype=t_ocean_ml.dtype)
+    ocn_out = torch.empty((14, n_tot), device=t_ocean_ml.device, dtype=t_ocean_ml.dtype)
     has_imp = 1 if (bc_snow is not None or dust_snow is not None) else 0
     z_imp = torch.zeros_like(t_ocean_ml.view(n_tot)) if has_imp else t_ocean_ml.view(n_tot)
     bc_buf = bc_snow.contiguous() if bc_snow is not None else z_imp
@@ -13422,9 +13424,12 @@ def run_surface_ocean_seaice_post_metal(
     )
     res_9 = tuple(ocn_out[k].view(orig_shape) for k in range(9))
     layers_out = ocn_out[9:12].view((3,) + orig_shape)
+    res = res_9 + (layers_out,)
     if return_f_pond:
-        return res_9 + (layers_out, ocn_out[12].view(orig_shape))
-    return res_9 + (layers_out,)
+        res = res + (ocn_out[12].view(orig_shape),)
+    if return_subl:
+        res = res + (ocn_out[13].view(orig_shape),)
+    return res
 
 
 def run_crm_distill_extract_metal(

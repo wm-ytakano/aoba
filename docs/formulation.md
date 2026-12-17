@@ -3896,6 +3896,14 @@ $$
 q^{x,\mathrm{new}} = \min(q^{\ast}, q^{\mathrm{new}})\,R^{\ast} + \max(q^{\mathrm{new}} - q^{\ast}, 0)\,R_{\mathrm{CH_4}}, \qquad q^{\ast} = q_n - \Delta q_{\mathrm{chem}} \tag{10.26}
 $$
 
+**Sea ice.** The host evaporates an ocean cell as $E = (1 - f_{\mathrm{ice}})E_{\mathrm{ow}} + f_{\mathrm{ice}}E_{\mathrm{si}}$, and sublimation on the ice draws first on the snow on it and then on the ice. The surface step passes on this split (`subl_seaice_snow`, `subl_seaice_bare`, `frost_seaice` of `LAND_WATER_PLANES`). The isotope flux of the cell is
+
+$$
+R_{\mathrm{evap}}E = R^{\mathrm{e}}_{\mathrm{ow}}\big(E - E_{\mathrm{sn}} - E_{\mathrm{bi}} + D_{\mathrm{si}}\big) + R_{\mathrm{sn}}E_{\mathrm{sn}} + \alpha_{\mathrm{si}}E_{\mathrm{bi}} - \alpha_i(T_{\mathrm{si}})\,R_0 D_{\mathrm{si}} \tag{10.27}
+$$
+
+The open water evaporates from seawater after Craig & Gordon (1965), (10.20), with $\alpha_\ell$ at the sea-surface temperature rather than the radiative temperature of the whole cell. Snow and ice sublimate without fractionation. Snow on sea ice is not a prognostic store here, because the host also moves it with the drifting ice; it gets $R_{\mathrm{sn}}$ of the snowfall archive of the cell. Ice frozen from seawater is enriched by the ice–water equilibrium, $\alpha_{\mathrm{si}} - 1 = 2.91$ permil for $^{18}\mathrm{O}$ and $21.2$ permil for D (Lehmann & Siegenthaler, 1991). Frost $D_{\mathrm{si}}$ forms in equilibrium with the vapor at the frost-weighted ice temperature, and the sea does not keep what the ice exchanges. The flux is linear in $R_0$ and enters (10.11) like that of the land.
+
 For comparison with observed precipitation, `monthly.zarr` holds precipitation-weighted means $\overline{\delta} = \sum P\delta / \sum P$ summed over every step (`d18o_precip_pw_permil`, `dd_precip_pw_permil`, `dexcess_precip_pw_permil`; NaN where no precipitation fell) and their weight `precip_iso_mm_day`. Combine months with `precip_iso_mm_day` times the month length as the weight. River and lake water are written as `d18o_river_permil` and `dd_river_permil` (weighted by `river_discharge_m3s`) and `d18o_lake_permil` and `dd_lake_permil`. The older `d18o_precip_permil` is weighted only over the few output samples per day (a plain mean where $P < 0.05\ \mathrm{mm\ day^{-1}}$); use the fields above for comparison with observations.
 
 ---

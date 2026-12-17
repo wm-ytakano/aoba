@@ -290,7 +290,7 @@ class SurfaceFluxDiagnostics:
     an_net: torch.Tensor | None = None        # Canopy net CO2 assimilation (GPP - R_d) [umol CO2 m^-2 s^-1]
     transp: torch.Tensor | None = None        # Canopy transpiration water flux [kg m^-2 s^-1]
     runoff_sfc: torch.Tensor | None = None    # Overland surface liquid runoff [kg m^-2 s^-1]
-    land_water: torch.Tensor | None = None    # Internal land water fluxes [9, ...], see `land_water_flux_planes` [kg m^-2 s^-1]
+    land_water: torch.Tensor | None = None    # Internal land fluxes [4 + N_SOIL, ...] then sea-ice fluxes [4, ...], see `land_water_flux_planes` and `seaice_water_planes` [kg m^-2 s^-1]
 
 
 def land_water_stores(sfc: SurfaceState) -> torch.Tensor:
@@ -327,6 +327,25 @@ def land_water_flux_planes(
     e_cap = torch.minimum(torch.clamp(e_trans, min=0.0), tot / dt)
     uptake = e_cap.unsqueeze(0) * avail / torch.clamp(tot, min=1.0e-6).unsqueeze(0)
     return torch.cat([torch.stack([rain_thru, melt_tot, e_soil, dew_ground], dim=0), uptake], dim=0)
+
+
+def seaice_water_planes(
+    subl: torch.Tensor,           # [...] sublimation on the ice share of the cell, frost if negative [kg m^-2 s^-1]
+    swe_old: torch.Tensor,        # [...] snow on sea ice before the step [kg m^-2 of the cell]
+    f_ice: torch.Tensor,
+    precip_snow: torch.Tensor,
+    t_seaice: torch.Tensor,       # [...] sea-ice surface temperature after the step [K]
+    dt: float,
+) -> torch.Tensor:
+    """Split sea-ice sublimation as `_ocean_seaice_post_core` does: snow first, bare ice beyond it.
+
+    Returns `[4, ...]`: sublimation of snow, of bare ice, frost [kg m^-2 s^-1], and frost times the ice temperature.
+    """
+    swe_raw = torch.clamp(swe_old, min=0.0) + float(dt) * (f_ice * precip_snow - subl)
+    s_pos = torch.clamp(subl, min=0.0)
+    s_ice = torch.minimum(torch.clamp(-swe_raw, min=0.0) / float(dt), s_pos)
+    frost = torch.clamp(-subl, min=0.0)
+    return torch.stack([s_pos - s_ice, s_ice, frost, frost * t_seaice], dim=0)
 
 
 def _default_aquifer_mm(
@@ -2008,6 +2027,7 @@ def _ocean_seaice_post_core(
     f_pond: torch.Tensor | None = None,
     return_f_pond: bool = False,
     u_star_ocean: torch.Tensor | None = None,
+    return_subl: bool = False,
 ):
     """Pure-tensor open-water, 3-layer brine-enthalpy sea ice, Archimedes flooding, and mixed-layer update.
 
@@ -2266,7 +2286,9 @@ def _ocean_seaice_post_core(
             torch.minimum(torch.clamp(fp0 * drain_fac + df_melt, min=0.0), pond_cap),
             torch.zeros_like(fp0),
         )
-        return res + (f_pond_next,)
+        res = res + (f_pond_next,)
+    if return_subl:
+        res = res + (f_ice * subl_si,)  # sublimation (frost if negative) on the ice share of the cell
     return res
 
 
@@ -3192,7 +3214,7 @@ def _step_surface_compacted_impl(
     s_ml_o = sfc.s_ocean_ml.index_select(0, ocn_idx) if getattr(sfc, "s_ocean_ml", None) is not None and sfc.s_ocean_ml is not None else None
     fp_o = sfc.f_pond.index_select(0, ocn_idx) if getattr(sfc, "f_pond", None) is not None and sfc.f_pond is not None else None
     if use_gpu_ocn:
-        t_ml_next_o, comp_final_o, m_si_next_o, t_si_new_o, swe_si_next_o, shf_o, evap_o, lhf_o, lw_emit_o, t_si_layers_new_o, f_pond_new_o = (
+        ocn_res = (
             dispatch_surface_ocean_seaice_post_metal(
                 t_ocean_ml=t_ml_o, t_ocean_ml_comp=comp0_o, h_ocean_ml=h_ml_o,
                 m_seaice=m_si_o, t_seaice=t_si_o, swe_seaice=swe_si_o,
@@ -3208,7 +3230,7 @@ def _step_surface_compacted_impl(
                 bc_snow=bc_snow_o, dust_snow=dust_snow_o,
                 t_seaice_layers=t_si_layers_o,
                 s_ocean_ml=s_ml_o, f_pond=fp_o, return_f_pond=True,
-                u_star_ocean=tr_ocn.u_star, c_h_ice_ocn=C_H_ICE_OCN,
+                u_star_ocean=tr_ocn.u_star, c_h_ice_ocn=C_H_ICE_OCN, return_subl=want_land_water,
             )
         )
     else:
@@ -3219,15 +3241,19 @@ def _step_surface_compacted_impl(
             + sw2f_o * (1.0 - alb_nir_dif.index_select(0, ocn_idx))
         )
         ocn_post_fn = maybe_cuda_compile(_ocean_seaice_post_core, device=dev)
-        t_ml_next_o, comp_final_o, m_si_next_o, t_si_new_o, swe_si_next_o, shf_o, evap_o, lhf_o, lw_emit_o, t_si_layers_new_o, f_pond_new_o = ocn_post_fn(
+        ocn_res = ocn_post_fn(
             t_ml_o, comp0_o, h_ml_o, m_si_o, t_si_o, swe_si_o,
             f_ice_o, qsat_ow_o, qsat_si_o, ga_h_o, ga_q_o, rho_sfc_o, cp_air_o, t_air_sfc_o, qv_1_o,
             sw_abs_o, sw1d_o, sw1f_o, sw2d_o, sw2f_o, lwd_o, ps_o, mu0_o, dt,
             bc_snow=bc_snow_o, dust_snow=dust_snow_o,
             t_seaice_layers=t_si_layers_o,
             s_ocean_ml=s_ml_o, f_pond=fp_o, return_f_pond=True,
-            u_star_ocean=tr_ocn.u_star,
+            u_star_ocean=tr_ocn.u_star, return_subl=want_land_water,
         )
+    t_ml_next_o, comp_final_o, m_si_next_o, t_si_new_o, swe_si_next_o, shf_o, evap_o, lhf_o, lw_emit_o, t_si_layers_new_o, f_pond_new_o = ocn_res[:11]
+    seaice_water_o = (
+        seaice_water_planes(ocn_res[11], swe_si_o, f_ice_o, ps_o, t_si_new_o, dt) if want_land_water else None
+    )
 
     # =========================================================================
     # PART C: COMMIT DISJOINT TERRESTRIAL & OCEAN UPDATES VIA FAST `index_copy_`
@@ -3312,8 +3338,11 @@ def _step_surface_compacted_impl(
             w_liq_t, bio_t.s_root_cap, f_org_t, rain_thru, melt_tot, e_soil,
             torch.where(is_land_t, e_trans, z_t), dew_ground, dt,
         )
-        land_water = torch.zeros((int(lw_t.shape[0]), n_tot), device=dev, dtype=dtype)
-        land_water.index_copy_(1, terr_idx, lw_t)
+        assert seaice_water_o is not None
+        n_lw = int(lw_t.shape[0])
+        land_water = torch.zeros((n_lw + int(seaice_water_o.shape[0]), n_tot), device=dev, dtype=dtype)
+        land_water[:n_lw].index_copy_(1, terr_idx, lw_t)
+        land_water[n_lw:].index_copy_(1, ocn_idx, seaice_water_o)
 
     return SurfaceFluxDiagnostics(
         shf=_merge2(shf_l, shf_o),
@@ -3710,7 +3739,7 @@ def step_surface(
         else sfc.t_seaice.unsqueeze(0).expand(3, *sfc.t_seaice.shape).clone()
     )
     ocn_post_fn = maybe_cuda_compile(_ocean_seaice_post_core, device=u_1.device)
-    t_ml_next, comp_final, m_si_next, t_si_new, swe_si_next, shf_o, evap_o, lhf_o, lw_emit_o, t_si_layers_new, f_pond_next = ocn_post_fn(
+    t_ml_next, comp_final, m_si_next, t_si_new, swe_si_next, shf_o, evap_o, lhf_o, lw_emit_o, t_si_layers_new, f_pond_next, *subl_l = ocn_post_fn(
         sfc.t_ocean_ml, comp0, sfc.h_ocean_ml, sfc.m_seaice, sfc.t_seaice, sfc.swe_seaice,
         f_ice, qsat_ow, qsat_si, ga_h_o, ga_q_o, rho_sfc, cp_air, t_air_sfc, qv_1,
         sw_abs, sw1_dir_down, sw1_dif_down, sw2_dir_down, sw2_dif_down, lw_down,
@@ -3721,7 +3750,13 @@ def step_surface(
         f_pond=getattr(sfc, "f_pond", None),
         return_f_pond=True,
         u_star_ocean=tr_ocn.u_star,
+        return_subl=want_land_water,
     )
+    if land_water is not None:
+        land_water = torch.cat([
+            land_water,
+            seaice_water_planes(subl_l[0], sfc.swe_seaice, f_ice, precip_snow, t_si_new, dt) * is_ocean.to(land_water.dtype),
+        ], dim=0)
 
     # =========================================================================
     # PART C: COMMIT PROGNOSTIC UPDATES BY SURFACE TYPE & MERGE DIAGNOSTICS

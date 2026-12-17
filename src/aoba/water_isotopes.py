@@ -49,7 +49,7 @@ import torch
 
 from aoba import constants as C
 from aoba.runtime import maybe_cuda_compile
-from aoba.surface import N_SOIL_LAYERS, SURF_ICESHEET, SURF_OCEAN
+from aoba.surface import N_SOIL_LAYERS, SURF_ICESHEET, SURF_LAND, SURF_OCEAN
 from aoba.thermodynamics import esat_liquid
 
 if TYPE_CHECKING:
@@ -77,6 +77,9 @@ MAX_PLUME_SUBSTEPS: int = 16       # Cap on the explicit sub-steps of the convec
 # 13, 445) and oxygen of atmospheric O2 (d18O = +23.5 permil; Kroopnick & Craig, 1972, Science, 175, 54)
 D18O_CH4_WATER: float = 23.5
 DD_CH4_WATER: float = -86.0
+# Sea ice frozen from seawater: ice-water equilibrium enrichment (Lehmann & Siegenthaler, 1991, J. Glaciol., 37, 23)
+EPS_SEAICE_18O: float = 2.91e-3
+EPS_SEAICE_HDO: float = 21.2e-3
 
 # Planes of the host closure's `water_flux` `[11, Nz, N_cells]` (interface planes: face between layers k and k + 1)
 WATER_FLUX_PLANES: tuple[str, ...] = (
@@ -93,7 +96,7 @@ WATER_FLUX_PLANES: tuple[str, ...] = (
     "t_cond",        # temperature at which the layer condensate forms [K]
 )
 
-# Planes of `land_water` `[30, N_cells]`: stores in kg m^-2 before and after the host surface step, and fluxes per step
+# Planes of `land_water` `[34, N_cells]`: stores in kg m^-2 before and after the host surface step, and fluxes per step
 N_LAND_STORES: int = N_SOIL_LAYERS + 3   # canopy water, snow, soil layers (liquid + ice), aquifer
 LAND_WATER_PLANES: tuple[str, ...] = (
     *(f"w_old_{k}" for k in range(N_LAND_STORES)), *(f"w_new_{k}" for k in range(N_LAND_STORES)),
@@ -101,6 +104,8 @@ LAND_WATER_PLANES: tuple[str, ...] = (
     "rain_thru", "melt", "e_soil", "dew_gnd",  # throughfall, snowmelt, soil evaporation, liquid dew on the ground
     *(f"uptake_{k}" for k in range(N_SOIL_LAYERS)),
     "runoff_sfc", "runoff_sub", "runoff_ice",
+    "subl_seaice_snow", "subl_seaice_bare",    # sublimation on sea ice: of its snow, of bare ice beyond it (ocean cells)
+    "frost_seaice", "frost_seaice_t",          # frost on sea ice, and frost times the ice surface temperature [K]
 )
 
 # Planes of `inland_water` `[13, N_cells]`: lakes [kg m^-2 of the cell], rivers [kg] and irrigation [kg m^-2] of one step
@@ -241,17 +246,18 @@ def pack_land_water(
     w_new: torch.Tensor,          # [N_LAND_STORES, N_sub] stores after it
     rain: torch.Tensor,           # [N_sub] rain and snow used by that surface step [kg m^-2 s^-1]
     snow: torch.Tensor,
-    flux: torch.Tensor,           # [4 + N_SOIL, N_sub] `land_water_flux_planes` [kg m^-2 s^-1]
+    flux: torch.Tensor,           # [8 + N_SOIL, N_sub] `land_water_flux_planes` + `seaice_water_planes` [kg m^-2 s^-1]
     runoff_sfc: torch.Tensor,
     runoff_total: torch.Tensor,
     runoff_ice: torch.Tensor,
     dt: float,
     land_share: torch.Tensor | None = None,  # [N_sub] share of the tile not covered by lakes
 ) -> torch.Tensor:
-    """Stack the host land water budget of one step as `LAND_WATER_PLANES` `[30, N_sub]` [kg m^-2]."""
+    """Stack the host land and sea-ice water budget of one step as `LAND_WATER_PLANES` `[34, N_sub]` [kg m^-2]."""
+    n_lf = 4 + N_SOIL_LAYERS
     f = torch.cat([
-        torch.stack([rain, snow], dim=0), flux,
-        torch.stack([runoff_sfc, runoff_total - runoff_ice - runoff_sfc, runoff_ice], dim=0),
+        torch.stack([rain, snow], dim=0), flux[:n_lf],
+        torch.stack([runoff_sfc, runoff_total - runoff_ice - runoff_sfc, runoff_ice], dim=0), flux[n_lf:],
     ], dim=0) * float(dt)
     return torch.cat([w_old, w_new, f if land_share is None else f * land_share], dim=0)
 
@@ -623,6 +629,34 @@ def _land_isotope_sources(
     )
 
 
+# AOBA Formulation Eq. (10.27)
+def _seaice_isotope_sources(
+    land_water: torch.Tensor,     # [34, N] LAND_WATER_PLANES [kg m^-2]
+    evap_m: torch.Tensor,         # [N] net evaporation of the cell in this step [kg m^-2]
+    x_snow: torch.Tensor,         # [N] R - 1 of the snow on sea ice (the snowfall archive of the cell)
+    x_ice: float,                 # R - 1 of sea ice frozen from seawater
+    alpha_ow: torch.Tensor,       # [N] liquid-vapor equilibrium factor at the sea-surface temperature
+    alpha_frost: torch.Tensor,    # [N] ice-vapor factor at the temperature of the ice that takes up frost
+    k_ow: torch.Tensor,           # [N] kinetic factor of open water
+    h_ow: torch.Tensor,           # [N] humidity relative to saturation at the sea-surface temperature
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Anomaly flux `s - b X_0` of an ocean cell whose evaporation the host splits between open water and sea ice.
+
+    Open water evaporates from seawater after Craig & Gordon (1965). Snow and ice sublimate without fractionation, so
+    they give up the ratio they hold; frost forms in equilibrium with the vapor. Returns `(s, b, has_ice)`.
+    """
+    ns = N_SOIL_LAYERS
+    f = land_water[2 * N_LAND_STORES:]
+    e_snow, e_bare, frost = f[9 + ns], f[10 + ns], f[11 + ns]
+    e_ow = evap_m - (e_snow + e_bare - frost)
+    e_pos, dew = torch.clamp(e_ow, min=0.0), torch.clamp(-e_ow, min=0.0)
+    cg = (1.0 - k_ow) / torch.clamp(1.0 - h_ow, min=0.06)
+    ev_a, ev_b = cg / alpha_ow, cg * h_ow
+    s = e_pos * (ev_a - ev_b - 1.0) - (alpha_ow - 1.0) * dew + e_snow * x_snow + e_bare * x_ice - (alpha_frost - 1.0) * frost
+    b = e_pos * ev_b + alpha_ow * dew + alpha_frost * frost
+    return s, b, (e_snow + e_bare + frost) > 0.0
+
+
 # AOBA Formulation Eqs. (10.21)-(10.22)
 def _land_isotope_update(
     x_land: torch.Tensor,
@@ -942,6 +976,7 @@ def step_water_isotopes(
     h_lake: torch.Tensor | None = None,
     downstream_idx: torch.Tensor | None = None,
     dq_chem: torch.Tensor | None = None,
+    t_ocean: torch.Tensor | None = None,
 ) -> None:
     """Advance isotopic fractionation (Craig-Gordon wind-regime + bare-soil + condensation + Stewart raindrop exchange).
 
@@ -961,6 +996,8 @@ def step_water_isotopes(
     `dq_chem` `[Nz, N_cells]` is the part of `q_n` that host chemistry changed after the water fluxes (stratospheric CH4
     oxidation and mesospheric photolysis): water it removes leaves with the ratio of its layer, water it makes carries
     `D18O_CH4_WATER` / `DD_CH4_WATER`.
+    Over sea ice, `land_water` also splits the evaporation of ocean cells between open water and sublimation of snow
+    and bare ice (`_seaice_isotope_sources`); open water then uses the sea-surface temperature `t_ocean`.
     """
     from aoba.kernels import can_use_crm_metal, dispatch_water_isotopes_conv_metal, dispatch_water_isotopes_metal
 
@@ -994,6 +1031,26 @@ def step_water_isotopes(
             h_l, evap_m, is_ice, lkd,
         )
         land_src = torch.stack([src18["s"], src18["b"], srcd["s"], srcd["b"]], dim=0)
+        if int(land_water.shape[0]) >= len(LAND_WATER_PLANES):
+            t_ow = t_ocean if t_ocean is not None else t_sfc
+            _, _, a18_ow, ad_ow = equilibrium_fractionation_factors(t_ow)
+            frost = land_water[2 * N_LAND_STORES + 11 + N_SOIL_LAYERS]
+            t_fr = torch.where(
+                frost > 0.0, land_water[2 * N_LAND_STORES + 12 + N_SOIL_LAYERS] / torch.clamp(frost, min=1.0e-30), t_sfc
+            )
+            a18_fr, ad_fr, _, _ = equilibrium_fractionation_factors(t_fr)
+            h_ow = torch.clamp(h_ocn, 0.05, 0.94) if h_ocn is not None else torch.clamp(h_l, 0.05, 0.94)
+            k18_ow = _k18_open_water(u10_cell, t_sfc)
+            s18, b18, has_ice = _seaice_isotope_sources(
+                land_water, evap_m, 1.0e-3 * iso.d18o_snow_permil, EPS_SEAICE_18O, a18_ow, a18_fr, k18_ow, h_ow
+            )
+            sd, bd, _ = _seaice_isotope_sources(
+                land_water, evap_m, 1.0e-3 * iso.dd_snow_permil, EPS_SEAICE_HDO, ad_ow, ad_fr, K_KIN_D_OVER_18 * k18_ow, h_ow
+            )
+            has_ice = has_ice & (surf_type == SURF_OCEAN)
+            land_src = torch.where(has_ice.unsqueeze(0), torch.stack([s18, b18, sd, bd], dim=0), land_src)
+            # The column kernels take the land source wherever the surface is not ocean
+            surf_type = torch.where(has_ice, torch.full_like(surf_type, SURF_LAND), surf_type)
 
     # Surface exchange and turbulence, plus inferred condensation and rain when the host's own fluxes are missing
     if water_flux is not None:

@@ -3894,6 +3894,14 @@ $$
 q^{x,\mathrm{new}} = \min(q^{\ast}, q^{\mathrm{new}})\,R^{\ast} + \max(q^{\mathrm{new}} - q^{\ast}, 0)\,R_{\mathrm{CH_4}}, \qquad q^{\ast} = q_n - \Delta q_{\mathrm{chem}} \tag{10.26}
 $$
 
+**海氷.** 本体は海の格子の蒸発を $E = (1 - f_{\mathrm{ice}})E_{\mathrm{ow}} + f_{\mathrm{ice}}E_{\mathrm{si}}$ とし、氷上の昇華はまず氷上の雪から、雪がなくなれば氷から取る。地表面ステップはこの内訳を渡す（`LAND_WATER_PLANES` の `subl_seaice_snow`・`subl_seaice_bare`・`frost_seaice`）。格子の同位体フラックスは次のとおり:
+
+$$
+R_{\mathrm{evap}}E = R^{\mathrm{e}}_{\mathrm{ow}}\big(E - E_{\mathrm{sn}} - E_{\mathrm{bi}} + D_{\mathrm{si}}\big) + R_{\mathrm{sn}}E_{\mathrm{sn}} + \alpha_{\mathrm{si}}E_{\mathrm{bi}} - \alpha_i(T_{\mathrm{si}})\,R_0 D_{\mathrm{si}} \tag{10.27}
+$$
+
+開水面は海水から Craig & Gordon (1965) の式 (10.20) で蒸発する。$\alpha_\ell$ には格子全体の放射温度ではなく海面水温での値を使う。雪と氷は分別せずに昇華する。本体は海氷上の雪を漂流する氷と一緒に動かすため、ここでは雪を予報貯留にしない。雪の比 $R_{\mathrm{sn}}$ には、その格子の降雪の積算値を使う。海水が凍ってできた氷は氷–水平衡の分だけ重く、$\alpha_{\mathrm{si}} - 1$ は $^{18}\mathrm{O}$ で 2.91 permil、D で 21.2 permil である（Lehmann & Siegenthaler, 1991）。霜 $D_{\mathrm{si}}$ は、霜で重みづけした氷の温度で水蒸気と平衡に生じる。氷が交換した分は海に残さない。このフラックスは $R_0$ について線形で、陸と同じく (10.11) に入る。
+
 降水の観測と比べるため、`monthly.zarr` には毎ステップ積算した降水量重みつき平均 $\overline{\delta} = \sum P\delta / \sum P$（`d18o_precip_pw_permil`・`dd_precip_pw_permil`・`dexcess_precip_pw_permil`。降水がなかった格子は NaN）と、その重み `precip_iso_mm_day` を出力する。複数の月をまとめるときは、`precip_iso_mm_day` に月の長さを掛けた値で重みづけする。河川水と湖水は `d18o_river_permil`、`dd_river_permil`（流量 `river_discharge_m3s` で加重）と `d18o_lake_permil`、`dd_lake_permil` に出力する。従来の `d18o_precip_permil` は、1 日に数回の出力標本だけで降水加重した値である（$P < 0.05\ \mathrm{mm\ day^{-1}}$ では単純平均）。観測との比較には上記の変数を使う。
 
 ---
