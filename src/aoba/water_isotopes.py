@@ -73,6 +73,10 @@ Z_SUBCLOUD_M: float = 1500.0       # Depth of the vapor reservoir exchanging iso
 RAIN_REEVAP_PREF_KGM2S: float = 1.5e-4   # Reference rain intensity (~13 mm/day) for sub-cloud re-evaporation (Risi et al., 2008)
 MELT_HALF_WIDTH_K: float = 2.0     # Falling precipitation turns from ice to liquid across T_FREEZE -/+ this width [K]
 MAX_PLUME_SUBSTEPS: int = 16       # Cap on the explicit sub-steps of the convective isotope transport
+# Water made by stratospheric CH4 oxidation: hydrogen of tropospheric CH4 (dD ~ -86 permil; Quay et al., 1999, GBC,
+# 13, 445) and oxygen of atmospheric O2 (d18O = +23.5 permil; Kroopnick & Craig, 1972, Science, 175, 54)
+D18O_CH4_WATER: float = 23.5
+DD_CH4_WATER: float = -86.0
 
 # Planes of the host closure's `water_flux` `[11, Nz, N_cells]` (interface planes: face between layers k and k + 1)
 WATER_FLUX_PLANES: tuple[str, ...] = (
@@ -895,6 +899,22 @@ def _step_convective_isotopes_core(
     )
 
 
+# AOBA Formulation Eq. (10.26)
+def _chemical_water_isotopes(
+    q_iso: torch.Tensor, q_before: torch.Tensor, q_after: torch.Tensor, x_made: float,
+) -> torch.Tensor:
+    """Isotopes of total water after chemistry took `q_before` to `q_after` [kg kg^-1].
+
+    A loss keeps the ratio of the layer; a gain adds water of anomaly `x_made`. Written in anomalies so that the
+    ratio stays exact in single precision.
+    """
+    q_safe = torch.clamp(q_before, min=1.0e-30)
+    x = torch.where(q_before > 0.0, q_iso / q_safe - 1.0, torch.full_like(q_iso, x_made))
+    kept = torch.minimum(q_before, q_after)
+    gain = torch.clamp(q_after - q_before, min=0.0)
+    return q_after + kept * x + gain * x_made
+
+
 # AOBA Formulation Eqs. (10.10)-(10.13)
 def step_water_isotopes(
     iso: WaterIsotopeState,
@@ -921,6 +941,7 @@ def step_water_isotopes(
     inland_water: torch.Tensor | None = None,
     h_lake: torch.Tensor | None = None,
     downstream_idx: torch.Tensor | None = None,
+    dq_chem: torch.Tensor | None = None,
 ) -> None:
     """Advance isotopic fractionation (Craig-Gordon wind-regime + bare-soil + condensation + Stewart raindrop exchange).
 
@@ -937,9 +958,15 @@ def step_water_isotopes(
     `inland_water` `[13, N_cells]` holds the lake, river and irrigation water of the step (`INLAND_WATER_PLANES`); it makes
     `x_lake_*` and `x_river_*` prognostic and needs `land_water`, the flow direction `downstream_idx`, and `h_lake`, the
     humidity relative to saturation at the lake surface temperature.
+    `dq_chem` `[Nz, N_cells]` is the part of `q_n` that host chemistry changed after the water fluxes (stratospheric CH4
+    oxidation and mesospheric photolysis): water it removes leaves with the ratio of its layer, water it makes carries
+    `D18O_CH4_WATER` / `DD_CH4_WATER`.
     """
     from aoba.kernels import can_use_crm_metal, dispatch_water_isotopes_conv_metal, dispatch_water_isotopes_metal
 
+    q_chem_new = q_n
+    if dq_chem is not None:
+        q_n = torch.clamp(q_n - dq_chem, min=0.0)  # the water that the fluxes account for
     land_src: torch.Tensor | None = None
     if land_water is not None:
         assert iso.x_land_18o is not None and iso.x_land_hdo is not None, "call init_land_isotopes first"
@@ -1020,3 +1047,8 @@ def step_water_isotopes(
         iso.q_n_18o, iso.q_n_hdo, iso.d18o_precip_permil, iso.dd_precip_permil, iso.dexcess_permil,
         iso.d18o_snow_permil, iso.dd_snow_permil, iso.snow_iso_weight,
     ) = out[:8]
+    if dq_chem is not None:
+        iso.q_n_18o, iso.q_n_hdo = (
+            _chemical_water_isotopes(q, q_n, q_chem_new, 1.0e-3 * d) for q, d in
+            ((iso.q_n_18o, D18O_CH4_WATER), (iso.q_n_hdo, DD_CH4_WATER))
+        )

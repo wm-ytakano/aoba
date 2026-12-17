@@ -817,3 +817,45 @@ def test_monthly_means_of_rivers_and_lakes() -> None:
     assert out["d18o_river_permil"][:2].tolist() == pytest.approx([-5.5, -7.0]) and out["d18o_river_permil"][2].isnan()
     assert out["d18o_lake_permil"][::2].tolist() == pytest.approx([-14.0, -14.0]) and out["d18o_lake_permil"][1].isnan()
     assert wi.inland_isotope_step_terms(iso, None, None) == {}
+
+
+def test_chemistry_removes_water_at_the_layer_ratio_and_adds_methane_water() -> None:
+    """Repeated photolysis leaves ratios alone; CH4 oxidation adds water of its own ratio; nothing else changes."""
+    g = torch.Generator().manual_seed(9)
+    q0 = 3.0e-6 * (0.5 + torch.rand(NZ, 64, generator=g, dtype=torch.float64))
+    r0 = 0.9 - 0.4 * torch.rand(NZ, 64, generator=g, dtype=torch.float64)
+    q, qi = q0.clone(), q0 * r0
+    for _ in range(1000):  # 1 % of the water lost each step
+        q_new = 0.99 * q
+        qi, q = wi._chemical_water_isotopes(qi, q, q_new, 1.0e-3 * wi.D18O_CH4_WATER), q_new
+    assert (qi / q - r0).abs().max() < 1.0e-12
+    gain = 1.0e-6 * torch.rand(NZ, 64, generator=g, dtype=torch.float64)
+    qi1 = wi._chemical_water_isotopes(qi, q, q + gain, 1.0e-3 * wi.DD_CH4_WATER)
+    assert ((qi1 - qi) - gain * (1.0 + 1.0e-3 * wi.DD_CH4_WATER)).abs().max() < 1.0e-20
+    # Single precision: the ratio of a layer that loses a little keeps all its digits
+    q32, r32 = q0.float(), r0.float()
+    out = wi._chemical_water_isotopes(q32 * r32, q32, 0.999 * q32, 0.0235)
+    assert ((out / (0.999 * q32)) - r32).abs().max() < 1.0e-6
+
+
+@pytest.mark.parametrize("surf", [SURF_OCEAN, SURF_LAND])
+def test_step_applies_chemistry_after_the_water_fluxes(surf: int) -> None:
+    """With `dq_chem`, the step equals a step on the water before chemistry followed by the chemistry alone."""
+    c = _columns(128, seed=4)
+    g = torch.Generator().manual_seed(5)
+    dq = c["q_n"] * (0.2 * torch.rand(NZ, 128, generator=g, dtype=torch.float64) - 0.1)
+    dq[: NZ // 2] = 0.0
+    base = _run(c, surf)
+    c2 = dict(c, q_n=c["q_n"] + dq)
+    iso = wi.init_water_isotope_state(c2["qn_old"])
+    iso.q_n_18o, iso.q_n_hdo = c["q_n_18o"].clone(), c["q_n_hdo"].clone()
+    nc = c["q_n"].shape[1]
+    wi.step_water_isotopes(
+        iso, c2["q_n"], c["temp_c"], c["rho_d"], c["dz_c"], torch.full((nc,), surf, dtype=torch.int32), c["t_sfc"],
+        c["evap"], c["rain"], c["snow"], 720.0, rh_sfc=c["rh"], u10_cell=c["u10"], lai_cell=c["lai"],
+        qn_old=c["qn_old"], dq_chem=dq,
+    )
+    for q_b, q_c, d in ((base.q_n_18o, iso.q_n_18o, wi.D18O_CH4_WATER), (base.q_n_hdo, iso.q_n_hdo, wi.DD_CH4_WATER)):
+        ref = wi._chemical_water_isotopes(q_b, c["q_n"], c2["q_n"], 1.0e-3 * d)
+        assert (q_c - ref).abs().max() < 1.0e-15
+    assert (iso.d18o_precip_permil - base.d18o_precip_permil).abs().max() == 0.0

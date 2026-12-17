@@ -3888,6 +3888,12 @@ $$
 
 同位体は水蒸気と雲を合わせて運ぶ。水蒸気だけを運び、雲には行き先の水蒸気と平衡な値を与える方法は保存的でない。移流で入ってきた雲の値が毎ステップ付け直され、低温の雲層で比に分別係数が繰り返し掛かるためである。移流では、同位体と同じ FCT・渦混合を施した随伴量 $q_n^{\ast}$ を併せて輸送し、$R^{\ast} = q_n^{x}/q_n^{\ast}$ と上式の始値に用いる。海面と土壌の蒸発には最下層の全水量の $R$ を使う。これが水蒸気の $R$ と異なるのは霧があるときだけである。さらに FCT リミッタが湿度の急変域に作る偽の極値を、移流前の自セル・隣接セル・上下層の比の範囲へ制限し、超過分を同じカラム内へ質量保存で再配分する（CAAS; Bradley et al., 2019）。戻し先の余裕が足りないカラムでは全層の比を一律の倍率で調整し、雨滴による除去も雲底下各層の比に比例させるため、比は常に正に保たれる。実装は `limit_tracer_ratio_caas`・`mix_scalars_like_qn`（`src/aoba/scvt_dynamics.py`）、収支の検証は `tests/test_water_isotope_budget.py` にある。海水の同位体比は $R = 1$ に固定する。
 
+水フラックスの後に本体の化学が水を変える分、すなわち成層圏の $\mathrm{CH_4}$ 酸化と中間圏の Lyman-$\alpha$ 光分解（10.2 節）は $\Delta q_{\mathrm{chem}}$ として渡す。本節のカラム更新は $q_n - \Delta q_{\mathrm{chem}}$ に対して行い、その後に化学を適用する。化学が取り除く水はその層の比で抜け、化学が作る水はメタン由来の水の比、すなわち対流圏 $\mathrm{CH_4}$ の水素（$\delta\mathrm{D} = -86$ permil; Quay et al., 1999）と大気 $\mathrm{O_2}$ の酸素（$\delta^{18}\mathrm{O} = +23.5$ permil; Kroopnick & Craig, 1972）の比をもつ。化学反応そのものの分別は無視した近似である。この扱いがないと、減った分が $R = 1$ の水として抜け、氷雲が軽くし続ける中間圏の比は際限なく下がる：
+
+$$
+q^{x,\mathrm{new}} = \min(q^{\ast}, q^{\mathrm{new}})\,R^{\ast} + \max(q^{\mathrm{new}} - q^{\ast}, 0)\,R_{\mathrm{CH_4}}, \qquad q^{\ast} = q_n - \Delta q_{\mathrm{chem}} \tag{10.26}
+$$
+
 降水の観測と比べるため、`monthly.zarr` には毎ステップ積算した降水量重みつき平均 $\overline{\delta} = \sum P\delta / \sum P$（`d18o_precip_pw_permil`・`dd_precip_pw_permil`・`dexcess_precip_pw_permil`。降水がなかった格子は NaN）と、その重み `precip_iso_mm_day` を出力する。複数の月をまとめるときは、`precip_iso_mm_day` に月の長さを掛けた値で重みづけする。河川水と湖水は `d18o_river_permil`、`dd_river_permil`（流量 `river_discharge_m3s` で加重）と `d18o_lake_permil`、`dd_lake_permil` に出力する。従来の `d18o_precip_permil` は、1 日に数回の出力標本だけで降水加重した値である（$P < 0.05\ \mathrm{mm\ day^{-1}}$ では単純平均）。観測との比較には上記の変数を使う。
 
 ---

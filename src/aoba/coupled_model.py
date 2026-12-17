@@ -8104,9 +8104,11 @@ def step_aoba_model(
     _do_anthro_cg = bool(cfg.enable_anthro_aerosols)
     _do_aero = bool(cfg.enable_natural_aerosols) or _do_anthro_cg
     _do_snow_bc = bool(cfg.enable_snow_bc_darkening)
+    dq_chem_iso: torch.Tensor | None = None  # Change of q_n by chemistry after the water fluxes, for water isotopes
     if bool(cfg.enable_strat_ch4_h2o):
         from aoba.ozone_chemistry import step_stratospheric_ch4_oxidation
 
+        qn_pre_chem = atmos.q_n.clone() if bool(cfg.enable_water_isotopes) else None
         step_stratospheric_ch4_oxidation(
             atmos=atmos,
             crm=model.crm if bool(cfg.enable_superparam) else None,
@@ -8115,6 +8117,8 @@ def step_aoba_model(
             sparse_crm_pool=model.sparse_crm_pool if bool(cfg.enable_superparam) else None,
             mu0=mu0,
         )
+        if qn_pre_chem is not None:
+            dq_chem_iso = atmos.q_n - qn_pre_chem
     # Lazily cached end-of-step host (P, T, RH) shared across volcanics, aerosols, ozone & water isotopes
     pres_host_end: torch.Tensor | None = None
     temp_host_end: torch.Tensor | None = None
@@ -8289,6 +8293,7 @@ def step_aoba_model(
         _has_iso_flux_cg = _do_iso and (flux_iso is not None)
         _has_iso_land_cg = _do_iso and (land_iso is not None)
         _has_iso_inland_cg = _has_iso_land_cg and (inland_iso is not None)
+        _has_iso_chem_cg = _do_iso and (dq_chem_iso is not None)
         _has_anthro_cg = _do_aero and _do_anthro_cg
         _has_lulcc_nf_cg = _has_lulcc_cg and (getattr(model.maml_land, "n_fert_kgn_m2s", None) is not None)
         _ndep_ant_s_cg: torch.Tensor | None = None
@@ -8423,6 +8428,8 @@ def step_aoba_model(
             inland_iso_i = downstream_iso_i = None
             if _has_iso_inland_cg:
                 inland_iso_i, downstream_iso_i = inp[p : p + 2]; p += 2
+            dq_chem_iso_i = inp[p] if _has_iso_chem_cg else None
+            if _has_iso_chem_cg: p += 1
             aqn_iso_i = inp[p] if _do_iso else None
             if _do_iso: p += 1
             o3_lat_rad_i = inp[p] if _do_o3 else None
@@ -8664,6 +8671,7 @@ def step_aoba_model(
                         if inland_iso_i is not None else None
                     ),
                     downstream_idx=downstream_iso_i,
+                    dq_chem=dq_chem_iso_i,
                 )
 
             out_l: list[torch.Tensor] = [
@@ -8747,6 +8755,9 @@ def step_aoba_model(
         if _has_iso_inland_cg:
             assert inland_iso is not None and downstream_iso is not None
             post_in.extend([inland_iso, downstream_iso])
+        if _has_iso_chem_cg:
+            assert dq_chem_iso is not None
+            post_in.append(dq_chem_iso)
         if _do_iso:
             post_in.append(atmos.q_n)
         if _do_o3:
@@ -8777,7 +8788,7 @@ def step_aoba_model(
             nz, nc, n_sub, m_crm, round(float(dt), 6),
             _do_sprites, _do_dust, _do_lc, _do_aero, _has_anthro_cg, bool(cfg.enable_natural_aerosols),
             _do_snow_bc, _do_nox, _do_o3, _do_iso,
-            _has_lakes, _has_fwet, _has_chl, _has_resp_leaf, _has_transp_cg, _has_iso_qn_pre_cg, _has_iso_mix_cg, _has_iso_flux_cg, _has_iso_land_cg, _has_iso_inland_cg,
+            _has_lakes, _has_fwet, _has_chl, _has_resp_leaf, _has_transp_cg, _has_iso_qn_pre_cg, _has_iso_mix_cg, _has_iso_flux_cg, _has_iso_land_cg, _has_iso_inland_cg, _has_iso_chem_cg,
             _has_lulcc_cg, _has_lulcc_nf_cg, _has_ant_ndep_cg,
             _has_lgt, _has_exp_lgt, _has_exp_lgt_tidx, _k_meso_nlc_cg, _has_volc_sad_cg,
             _lc_keys, _bio_keys, _aero_keys, _nox_keys, _oz_keys, _iso_keys,
@@ -9432,6 +9443,7 @@ def step_aoba_model(
                     if inland_iso is not None else None
                 ),
                 downstream_idx=downstream_iso,
+                dq_chem=dq_chem_iso,
             )
 
     # 8b-3. Silicate Weathering Thermostat -> Ocean BGC & Prognostic CO2 (shared across Super-Graph & eager)
