@@ -10018,14 +10018,14 @@ inline void _iso_eq_factors(float temp_k, float t_ice_all, thread float& a18_eff
 kernel void water_isotopes_col(
     device float* q18_io           [[buffer(0)]],   // [nz, nc] in/out
     device float* qd_io            [[buffer(1)]],   // [nz, nc] in/out
-    device float* sfc_io           [[buffer(2)]],   // [6, nc]: d18p, ddp, dex, d18s, dds, snow_w
+    device float* sfc_io           [[buffer(2)]],   // [8, nc]: d18p, ddp, dex, d18s, dds, snow_w, out x0_18, x0_d
     device const float* q_v        [[buffer(3)]],   // [nz, nc]
     device const float* temp_c     [[buffer(4)]],   // [nz, nc]
     device const float* rho_d      [[buffer(5)]],   // [nz, nc]
     device const float* dz_c       [[buffer(6)]],   // [nz, nc]
-    device const float* sfc_in     [[buffer(7)]],   // [9, nc]: is_ocn, t_sfc, evap, rain, snow, rh_sfc, u10, lai, h_ocn
+    device const float* sfc_in     [[buffer(7)]],   // [13, nc]: is_ocn, t_sfc, evap, rain, snow, rh_sfc, u10, lai, h_ocn, land s18, b18, sd, bd
     device const float* qv_old_in  [[buffer(8)]],   // [nz, nc] or dummy
-    constant ulong4& u_dim         [[buffer(9)]],   // [nz, nc, flags (bit0=rh, bit1=u10, bit2=lai, bit3=qv_old, bit4=h_ocn, bit5=mix), 0]
+    constant ulong4& u_dim         [[buffer(9)]],   // [nz, nc, flags (bit0=rh, bit1=u10, bit2=lai, bit3=qv_old, bit4=h_ocn, bit5=mix, bit6=land), 0]
     constant float4& f_p0          [[buffer(10)]],  // [dt, kappa_drop_18, kappa_drop_d, t_ice_all]
     device const float* mix_in     [[buffer(11)]],  // [nz-1, nc] two-way turbulent exchange [kg m^-2] or dummy
     uint c [[thread_position_in_grid]])
@@ -10041,6 +10041,7 @@ kernel void water_isotopes_col(
     bool has_qv_old = (flags & 8u) != 0u;
     bool has_h_ocn  = (flags & 16u) != 0u;
     bool has_mix    = (flags & 32u) != 0u;
+    bool has_land   = (flags & 64u) != 0u;
     float dt = f_p0.x;
     float k_drop18  = f_p0.y;
     float k_dropd   = f_p0.z;
@@ -10184,7 +10185,11 @@ kernel void water_isotopes_col(
             float c_neg = max(-ck, 0.0f);
             float dg = m0[k] + in_up + in_dn + c_neg + am1 * c_pos + 1.0e-15f * dmk[k];
             float rhs = (xr[k] - m0[k]) + c_neg * (r_src - 1.0f) - am1 * c_pos;
-            if (k == 0u) {
+            if (k == 0u && has_land && is_ocn < 0.5f) {
+                // Land evaporation and dew: anomaly flux s - b X_0 of `_land_isotope_sources`
+                dg += evap_m + sfc_in[(10u + 2u * s) * nc + c];
+                rhs += sfc_in[(9u + 2u * s) * nc + c];
+            } else if (k == 0u) {
                 dg += e_pos * (1.0f + ev_b) + (a_sfc - 1.0f) * dew;
                 rhs += e_pos * (ev_a - ev_b - 1.0f) - (a_sfc - 1.0f) * dew;
             }
@@ -10203,6 +10208,7 @@ kernel void water_isotopes_col(
             if (k < n_sub) i_sub += m1[k] * (1.0f + xr[k]);
         }
         if (c_tot <= 0.0f) r_cnd = r_src;
+        sfc_io[(6u + s) * nc + c] = xr[0];
 
         // Raindrop <-> sub-cloud vapor exchange (implicit, exactly compensating)
         float ak = a_l0 * kappa;
@@ -13523,13 +13529,14 @@ def run_water_isotopes_metal(
     qn_old: torch.Tensor | None = None,
     h_ocn: torch.Tensor | None = None,
     mix_m: torch.Tensor | None = None,
+    land_src: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     nz, nc = q_n.shape
     dev = q_n.device
     q18_io = q_n_18o.contiguous().clone()
     qd_io = q_n_hdo.contiguous().clone()
     z0 = torch.zeros((nc,), device=dev, dtype=torch.float32)
-    sfc_io = torch.stack([d18o_precip, dd_precip, z0, d18o_snow, dd_snow, snow_iso_weight], dim=0).contiguous()
+    sfc_io = torch.stack([d18o_precip, dd_precip, z0, d18o_snow, dd_snow, snow_iso_weight, z0, z0], dim=0).contiguous()
     is_ocn = (surf_type == surf_ocean_id).to(torch.float32)
     flags = 0
     if rh_sfc is not None:
@@ -13544,6 +13551,8 @@ def run_water_isotopes_metal(
         flags |= 16
     if mix_m is not None:
         flags |= 32
+    if land_src is not None:
+        flags |= 64
     qn_old_b = qn_old.contiguous() if qn_old is not None else q_n.contiguous()
     sfc_in = torch.stack([
         is_ocn, t_sfc, evap_cell, rain_cell, snow_cell,
@@ -13551,6 +13560,7 @@ def run_water_isotopes_metal(
         u10_cell if u10_cell is not None else z0,
         lai_cell if lai_cell is not None else z0,
         h_ocn if h_ocn is not None else z0,
+        *(land_src.unbind(0) if land_src is not None else (z0,) * 4),
     ], dim=0).contiguous()
     lib.water_isotopes_col(
         q18_io, qd_io, sfc_io,
@@ -13561,7 +13571,7 @@ def run_water_isotopes_metal(
         mix_m.contiguous() if mix_m is not None else z0,
         threads=nc,
     )
-    return q18_io, qd_io, sfc_io[0], sfc_io[1], sfc_io[2], sfc_io[3], sfc_io[4], sfc_io[5]
+    return (q18_io, qd_io, *sfc_io.unbind(0))
 
 
 def run_water_isotopes_conv_metal(

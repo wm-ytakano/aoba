@@ -2050,6 +2050,12 @@ def _apply_dynamic_icesheet_update(model: AOBAState) -> None:
         )
         if model.river is not None:
             from aoba.surface import _kahan_add
+            if model.water_isotopes is not None and model.water_isotopes.x_river_18o is not None:
+                m_spill = spill_m3 * 1000.0
+                share = m_spill / torch.clamp(model.river.storage_kg + m_spill, min=1.0)
+                for tag in ("18o", "hdo"):
+                    x_riv, x_lake = (getattr(model.water_isotopes, f"x_{w}_{tag}") for w in ("river", "lake"))
+                    setattr(model.water_isotopes, f"x_river_{tag}", x_riv + share * (x_lake[0] - x_riv))
             model.river.storage_kg, model.river.storage_comp = _kahan_add(
                 model.river.storage_kg, spill_m3 * 1000.0, model.river.storage_comp
             )
@@ -4065,6 +4071,16 @@ def step_aoba_model(
         _w_root_pre_lk = sfc_sub.w_root.clone()
         _w_aq_pre_lk = sfc_sub.w_aquifer_mm.clone() if getattr(sfc_sub, "w_aquifer_mm", None) is not None and sfc_sub.w_aquifer_mm is not None else None
 
+    _do_land_iso = bool(cfg.enable_water_isotopes)
+    if _do_land_iso:
+        from aoba.surface import land_water_stores
+
+        _lw_pre_iso = land_water_stores(sfc_sub)
+    # Water moved by lakes, rivers and irrigation in this step, for the isotopes of these stores
+    inland_rec: dict[str, torch.Tensor] | None = (
+        {} if _do_land_iso and (_do_dyn_lakes or bool(cfg.enable_river_routing)) else None
+    )
+
     # 4. Subgrid MAML Land/Snow/Soil/Two-Leaf Biosphere & Ocean/Sea-Ice Balance + Host Voronoi Ekman Ocean
     sfc_diag_sub = step_surface(
         sfc=sfc_sub,
@@ -4087,6 +4103,7 @@ def step_aoba_model(
         dt=dt,
         precomputed_albedos=_pre_alb_sub,
         dynamic_icesheet_active=bool(cfg.enable_dynamic_icesheet),
+        want_land_water=_do_land_iso,
     )
 
     # Optional dynamic MAML wetland/floodplain/lake evaporation boost & coupled wave/sea-spray fluxes
@@ -4115,6 +4132,8 @@ def step_aoba_model(
         d_evap_wet = torch.minimum(d_evap_raw, avail_liq_rate)
         d_lhf_wet = d_evap_wet * C.L_V0
         sfc_diag_sub.evap = sfc_diag_sub.evap + d_evap_wet
+        if sfc_diag_sub.land_water is not None:
+            sfc_diag_sub.land_water[2] += d_evap_wet  # drawn from the top soil layer
         sfc_diag_sub.lhf = sfc_diag_sub.lhf + d_lhf_wet
         w_l0 = torch.clamp(sfc_sub.w_liq_soil[0], min=0.0)
         w_i0 = torch.clamp(sfc_sub.w_ice_soil[0], min=0.0)
@@ -4129,6 +4148,7 @@ def step_aoba_model(
         from aoba.lakes import step_dynamic_lakes
 
         f_lake_pre_sub = torch.clamp(_cell_to_sub(model.lakes.f_lake, nc, n_sub), 0.0, 1.0)
+        _lk_frozen_pre = (model.lakes.h_ice > 1.0e-4).to(mesh.area_cell.dtype)
         step_dynamic_lakes(
             lake=model.lakes,
             u_1=_sub_to_cell(u_sub_0, nc, n_sub),
@@ -4151,6 +4171,13 @@ def step_aoba_model(
             dt=dt,
             k_ext_m1=float(cfg.lake_extinction_m1),
         )
+        if inland_rec is not None:
+            from aoba.water_isotopes import lake_water_record
+
+            inland_rec.update(lake_water_record(
+                model.lakes, _sub_to_cell(rain_prev_sub + snow_prev_sub, nc, n_sub), _sub_to_cell(f_lake_pre_sub, nc, n_sub),
+                _lk_frozen_pre, mesh.area_cell, dt,
+            ))
         omf_l = 1.0 - f_lake_pre_sub
         # Close 4-way (Atm + Land + Lake + Ocean) water budget by scaling land water store increments by (1 - f_lake)
         _is_land_lk = sfc_sub.surf_type == SURF_LAND
@@ -4185,6 +4212,23 @@ def step_aoba_model(
         sfc_diag_sub.alb_vis_dif = omf_l * sfc_diag_sub.alb_vis_dif + f_lake_pre_sub * _cell_to_sub(model.lakes.alb_vis_dif, nc, n_sub)
         sfc_diag_sub.alb_nir_dir = omf_l * sfc_diag_sub.alb_nir_dir + f_lake_pre_sub * _cell_to_sub(model.lakes.alb_nir_dir, nc, n_sub)
         sfc_diag_sub.alb_nir_dif = omf_l * sfc_diag_sub.alb_nir_dif + f_lake_pre_sub * _cell_to_sub(model.lakes.alb_nir_dif, nc, n_sub)
+
+    # Land water budget of this surface step for the isotopes of the land stores
+    land_iso: torch.Tensor | None = None
+    if _do_land_iso:
+        from aoba.water_isotopes import pack_land_water
+
+        assert sfc_diag_sub.land_water is not None and sfc_diag_sub.runoff_sfc is not None
+        land_iso = _sub_to_cell(
+            pack_land_water(
+                _lw_pre_iso, land_water_stores(sfc_sub), rain_prev_sub, snow_prev_sub, sfc_diag_sub.land_water,
+                sfc_diag_sub.runoff_sfc, sfc_diag_sub.runoff_total, sfc_diag_sub.runoff_ice, dt,
+                land_share=(
+                    torch.where(sfc_sub.surf_type == SURF_LAND, 1.0 - f_lake_pre_sub, torch.ones_like(rain_prev_sub))
+                    if _do_dyn_lakes else None
+                ),
+            ), nc, n_sub,
+        )
 
     langmuir_ocn = None
     if bool(cfg.enable_wave_coupling):
@@ -4430,6 +4474,7 @@ def step_aoba_model(
                 mesh.area_cell,
                 dt,
                 lake_state=model.lakes if bool(cfg.enable_dynamic_lakes) else None,
+                record=inland_rec,
             )
             if (
                 bool(cfg.enable_lulcc)
@@ -4453,6 +4498,7 @@ def step_aoba_model(
                     t_soil=sfc_sub.t_soil,
                     t_irrig_k=torch.clamp(temp_sfc_in, min=C.T_FREEZE, max=303.15),
                     land_carbon=model.land_carbon,
+                    record=inland_rec,
                 )
 
         tau_x_ocn = _sub_to_cell(sfc_diag_sub.tau_x, nc, n_sub)
@@ -4952,6 +4998,7 @@ def step_aoba_model(
                 mesh.area_cell,
                 dt,
                 lake_state=lake_arg,
+                record=inland_rec,
             )
             if (
                 bool(cfg.enable_lulcc)
@@ -4975,6 +5022,7 @@ def step_aoba_model(
                     t_soil=sfc_sub.t_soil,
                     t_irrig_k=torch.clamp(temp_sfc_in, min=C.T_FREEZE, max=303.15),
                     land_carbon=model.land_carbon,
+                    record=inland_rec,
                 )
         if str(cfg.ocean_mode).strip().lower() == "prescribed_sst":
             from aoba.ocean_prescribed import init_prescribed_ocean_state, step_prescribed_ocean
@@ -5548,7 +5596,7 @@ def step_aoba_model(
         thm_before_crm = atmos.theta_m.clone()
         du_crm_c = torch.zeros_like(u_host_new)
         dv_crm_c = torch.zeros_like(v_host_new)
-        sfc_diag_tile = {k: v.reshape(nc, ny_t, nx_t) for k, v in sfc_diag_sub.__dict__.items()}
+        sfc_diag_tile = {k: v.reshape(nc, ny_t, nx_t) for k, v in sfc_diag_sub.__dict__.items() if k != "land_water"}
         is_ocn_tile = is_ocn_sub.reshape(nc, ny_t, nx_t)
         u_sfc_tile = torch.hypot(u_sub_post, v_sub_post).reshape(nc, ny_t, nx_t)
         q_dust_4d = (
@@ -7931,6 +7979,26 @@ def step_aoba_model(
     _do_nox = bool(cfg.enable_red_sprites) or float(cfg.z_top) >= 68000.0
     _do_o3 = str(cfg.o3_mode).strip().lower() == "prognostic"
     _do_iso = bool(cfg.enable_water_isotopes)
+    inland_iso: torch.Tensor | None = None
+    downstream_iso: torch.Tensor | None = None
+    if inland_rec is not None:
+        from aoba.water_isotopes import pack_inland_water
+
+        inland_iso = pack_inland_water(inland_rec, mesh.area_cell)
+        downstream_iso = (
+            model.river.downstream_idx if model.river is not None else torch.arange(nc, device=mesh.area_cell.device)
+        )
+    if _do_iso and (
+        model.water_isotopes is None or model.water_isotopes.x_land_18o is None or model.water_isotopes.x_river_18o is None
+    ):
+        from aoba.water_isotopes import init_land_isotopes, init_water_isotope_state
+
+        if model.water_isotopes is None:
+            model.water_isotopes = init_water_isotope_state(qn_pre_iso if qn_pre_iso is not None else atmos.q_n)
+        init_land_isotopes(
+            model.water_isotopes,
+            _sub_to_cell(sfc_sub.t_soil_deep if sfc_sub.t_soil_deep is not None else sfc_sub.t_soil[-1], nc, n_sub),
+        )
     _noon_buf_pre = getattr(clim_sub, "_noon_buf", None)
     _noon_seen_pre = getattr(clim_sub, "_noon_seen", None)
     _has_lulcc_cg = bool(cfg.enable_lulcc) and (model.maml_land is not None) and (getattr(model.maml_land, "f_crop", None) is not None)
@@ -7996,6 +8064,8 @@ def step_aoba_model(
         _has_iso_qn_pre_cg = _do_iso and (qn_pre_iso is not None)
         _has_iso_mix_cg = _do_iso and (mix_iso is not None)
         _has_iso_flux_cg = _do_iso and (flux_iso is not None)
+        _has_iso_land_cg = _do_iso and (land_iso is not None)
+        _has_iso_inland_cg = _has_iso_land_cg and (inland_iso is not None)
         _has_anthro_cg = _do_aero and _do_anthro_cg
         _has_lulcc_nf_cg = _has_lulcc_cg and (getattr(model.maml_land, "n_fert_kgn_m2s", None) is not None)
         _ndep_ant_s_cg: torch.Tensor | None = None
@@ -8125,6 +8195,11 @@ def step_aoba_model(
             if _has_iso_mix_cg: p += 1
             flux_iso_i = inp[p] if _has_iso_flux_cg else None
             if _has_iso_flux_cg: p += 1
+            land_iso_i = inp[p] if _has_iso_land_cg else None
+            if _has_iso_land_cg: p += 1
+            inland_iso_i = downstream_iso_i = None
+            if _has_iso_inland_cg:
+                inland_iso_i, downstream_iso_i = inp[p : p + 2]; p += 2
             aqn_iso_i = inp[p] if _do_iso else None
             if _do_iso: p += 1
             o3_lat_rad_i = inp[p] if _do_o3 else None
@@ -8358,6 +8433,14 @@ def step_aoba_model(
                     h_ocn=ocean_surface_humidity(aqv_i[0], toc_c_i, p_end[0], arho_i[0], atmos.dz_c[0]),
                     mix_m=mix_iso_i,
                     water_flux=flux_iso_i,
+                    land_water=land_iso_i,
+                    h_land=ocean_surface_humidity(aqv_i[0], trad_c, p_end[0], arho_i[0], atmos.dz_c[0], activity=1.0),
+                    inland_water=inland_iso_i,
+                    h_lake=(
+                        ocean_surface_humidity(aqv_i[0], inland_iso_i[3], p_end[0], arho_i[0], atmos.dz_c[0], activity=1.0)
+                        if inland_iso_i is not None else None
+                    ),
+                    downstream_idx=downstream_iso_i,
                 )
 
             out_l: list[torch.Tensor] = [
@@ -8435,6 +8518,12 @@ def step_aoba_model(
         if _has_iso_flux_cg:
             assert flux_iso is not None
             post_in.append(flux_iso)
+        if _has_iso_land_cg:
+            assert land_iso is not None
+            post_in.append(land_iso)
+        if _has_iso_inland_cg:
+            assert inland_iso is not None and downstream_iso is not None
+            post_in.extend([inland_iso, downstream_iso])
         if _do_iso:
             post_in.append(atmos.q_n)
         if _do_o3:
@@ -8465,7 +8554,7 @@ def step_aoba_model(
             nz, nc, n_sub, m_crm, round(float(dt), 6),
             _do_sprites, _do_dust, _do_lc, _do_aero, _has_anthro_cg, bool(cfg.enable_natural_aerosols),
             _do_snow_bc, _do_nox, _do_o3, _do_iso,
-            _has_lakes, _has_fwet, _has_chl, _has_resp_leaf, _has_transp_cg, _has_iso_qn_pre_cg, _has_iso_mix_cg, _has_iso_flux_cg,
+            _has_lakes, _has_fwet, _has_chl, _has_resp_leaf, _has_transp_cg, _has_iso_qn_pre_cg, _has_iso_mix_cg, _has_iso_flux_cg, _has_iso_land_cg, _has_iso_inland_cg,
             _has_lulcc_cg, _has_lulcc_nf_cg, _has_ant_ndep_cg,
             _has_lgt, _has_exp_lgt, _has_exp_lgt_tidx, _k_meso_nlc_cg, _has_volc_sad_cg,
             _lc_keys, _bio_keys, _aero_keys, _nox_keys, _oz_keys, _iso_keys,
@@ -9074,10 +9163,9 @@ def step_aoba_model(
             )
         # 8b-8. Stable Water Isotopes (H2^18O, HDO) Fractionation & Ice-Core Archiving
         if bool(cfg.enable_water_isotopes):
-            from aoba.water_isotopes import init_water_isotope_state, ocean_surface_humidity, step_water_isotopes
+            from aoba.water_isotopes import ocean_surface_humidity, step_water_isotopes
 
-            if model.water_isotopes is None:
-                model.water_isotopes = init_water_isotope_state(qn_pre_iso if qn_pre_iso is not None else atmos.q_n)
+            assert model.water_isotopes is not None
             pres_host_iso, temp_host_iso = _get_host_pt_end()
             rh_sfc_iso = (
                 torch.clamp(rh_host_end[0], 0.15, 0.99)
@@ -9109,6 +9197,18 @@ def step_aoba_model(
                 ),
                 mix_m=mix_iso,
                 water_flux=flux_iso,
+                land_water=land_iso,
+                h_land=ocean_surface_humidity(
+                    atmos.q_v[0], t_rad_cell, pres_host_iso[0], atmos.rho_d[0], atmos.dz_c[0], activity=1.0
+                ),
+                inland_water=inland_iso,
+                h_lake=(
+                    ocean_surface_humidity(
+                        atmos.q_v[0], inland_iso[3], pres_host_iso[0], atmos.rho_d[0], atmos.dz_c[0], activity=1.0
+                    )
+                    if inland_iso is not None else None
+                ),
+                downstream_idx=downstream_iso,
             )
 
     # 8b-3. Silicate Weathering Thermostat -> Ocean BGC & Prognostic CO2 (shared across Super-Graph & eager)

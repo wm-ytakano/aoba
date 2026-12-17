@@ -1892,6 +1892,9 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
                     setattr(model.water_isotopes, k, remapped.to(device=device))
                 else:
                     setattr(model.water_isotopes, k, vh.to(device=device))
+            elif k.startswith(("x_land_", "x_lake_")) and v.ndim == 2 and int(v.shape[1]) == nc_old:
+                vh = v.cpu().index_select(1, atm_h_idx) if atm_h_idx is not None else v.cpu()
+                setattr(model.water_isotopes, k, vh.to(device=device))
             elif v.ndim == 1 and int(v.shape[0]) == nc_old:
                 vh = v.cpu().index_select(0, atm_h_idx) if atm_h_idx is not None else v.cpu()
                 setattr(model.water_isotopes, k, vh.to(device=device))

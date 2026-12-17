@@ -290,6 +290,43 @@ class SurfaceFluxDiagnostics:
     an_net: torch.Tensor | None = None        # Canopy net CO2 assimilation (GPP - R_d) [umol CO2 m^-2 s^-1]
     transp: torch.Tensor | None = None        # Canopy transpiration water flux [kg m^-2 s^-1]
     runoff_sfc: torch.Tensor | None = None    # Overland surface liquid runoff [kg m^-2 s^-1]
+    land_water: torch.Tensor | None = None    # Internal land water fluxes [9, ...], see `land_water_flux_planes` [kg m^-2 s^-1]
+
+
+def land_water_stores(sfc: SurfaceState) -> torch.Tensor:
+    """Return the land water stores `[N_SOIL + 3, ...]` [kg m^-2]: canopy, snow, soil layers (liquid + ice), aquifer.
+
+    Snow held by the canopy is counted with the snowpack.
+    """
+    snow = sfc.swe_land if sfc.w_snow_canopy is None else sfc.swe_land + sfc.w_snow_canopy
+    aquifer = torch.zeros_like(sfc.swe_land) if sfc.w_aquifer_mm is None else sfc.w_aquifer_mm
+    dz, _, _ = _get_soil_geom_tensors(sfc.w_liq_soil.device, sfc.w_liq_soil.dtype, sfc.w_liq_soil.shape[1:])
+    soil = dz * (RHO_WATER * sfc.w_liq_soil + RHO_ICE_SOLID * sfc.w_ice_soil)
+    return torch.cat([sfc.w_canopy.unsqueeze(0), snow.unsqueeze(0), soil, aquifer.unsqueeze(0)], dim=0)
+
+
+def land_water_flux_planes(
+    w_liq: torch.Tensor,          # [N_SOIL, ...] soil liquid before the hydrology step [m^3 m^-3]
+    s_root_cap: torch.Tensor,
+    f_org_soil: torch.Tensor | None,
+    rain_thru: torch.Tensor,
+    melt_tot: torch.Tensor,
+    e_soil: torch.Tensor,
+    e_trans: torch.Tensor,
+    dew_ground: torch.Tensor,
+    dt: float,
+) -> torch.Tensor:
+    """Stack throughfall, snowmelt, soil evaporation, liquid dew on the ground and root uptake of each layer.
+
+    Returns `[4 + N_SOIL, ...]` [kg m^-2 s^-1]. The uptake repeats the split used inside `_soil_hydro_core`.
+    """
+    w_avail, w_up, _ = compute_root_zone_weights_and_water(w_liq, s_root_cap, f_org_soil=f_org_soil)
+    avail = torch.where(w_avail > 1.0e-6, w_avail, torch.zeros_like(w_avail)).unsqueeze(0) * w_up
+    avail = torch.cat([torch.clamp(avail[:1] - e_soil.unsqueeze(0) * dt, min=0.0), avail[1:]], dim=0)
+    tot = avail.sum(dim=0)
+    e_cap = torch.minimum(torch.clamp(e_trans, min=0.0), tot / dt)
+    uptake = e_cap.unsqueeze(0) * avail / torch.clamp(tot, min=1.0e-6).unsqueeze(0)
+    return torch.cat([torch.stack([rain_thru, melt_tot, e_soil, dew_ground], dim=0), uptake], dim=0)
 
 
 def _default_aquifer_mm(
@@ -2492,6 +2529,7 @@ def _step_surface_compacted(
     a_sn: torch.Tensor,
     f_ice: torch.Tensor,
     dynamic_icesheet_active: bool = False,
+    want_land_water: bool = False,
 ) -> SurfaceFluxDiagnostics:
     """Bit-equivalent compacted `step_surface` running Part A strictly on terrestrial tiles (~29%) and Part B on ocean tiles."""
     dev = u_1.device
@@ -2584,6 +2622,7 @@ def _step_surface_compacted(
             imp_keys,
             lulcc_keys,
             bool(dynamic_icesheet_active),
+            bool(want_land_water),
             round(float(dt), 6),
         )
 
@@ -2648,6 +2687,7 @@ def _step_surface_compacted(
                 inp[34], inp[35], inp[36], inp[37],
                 inp[38], inp[39], inp[40], inp[41],
                 dynamic_icesheet_active=dynamic_icesheet_active,
+                want_land_water=want_land_water,
             )
             return [
                 sfc_v.t_soil, sfc_v.w_liq_soil, sfc_v.w_ice_soil, sfc_v.w_root, sfc_v.w_canopy,
@@ -2662,7 +2702,7 @@ def _step_surface_compacted(
                 diag_v.resp_leaf, diag_v.an_net, diag_v.transp, diag_v.runoff_sfc,
                 sfc_v.t_seaice_layers, sfc_v.f_pond,
                 sfc_v.w_snow_canopy, sfc_v.t_soil_deep, sfc_v.w_aquifer_mm,
-            ]
+            ] + ([diag_v.land_water] if diag_v.land_water is not None else [])
 
         out = run_cuda_graph_cached(g_key, live_in, _cg_body, warmup_calls=2, clone_outputs=False)
         sfc.t_soil.copy_(out[0])
@@ -2714,6 +2754,7 @@ def _step_surface_compacted(
             an_net=out[35].clone(),
             transp=out[36].clone(),
             runoff_sfc=out[37].clone(),
+            land_water=out[43].clone() if want_land_water else None,
         )
 
     return _step_surface_compacted_impl(
@@ -2724,6 +2765,7 @@ def _step_surface_compacted(
         alb_vis_dir, alb_vis_dif, alb_nir_dir, alb_nir_dif,
         h_exp, lai_exp, a_sn, f_ice,
         dynamic_icesheet_active=dynamic_icesheet_active,
+        want_land_water=want_land_water,
     )
 
 
@@ -2760,6 +2802,7 @@ def _step_surface_compacted_impl(
     a_sn: torch.Tensor,
     f_ice: torch.Tensor,
     dynamic_icesheet_active: bool = False,
+    want_land_water: bool = False,
 ) -> SurfaceFluxDiagnostics:
     """Core compacted terrestrial+ocean surface integration body (shared across CUDA Graph & MPS/CPU)."""
     dev = u_1.device
@@ -3251,6 +3294,15 @@ def _step_surface_compacted_impl(
     emiss = torch.full((n_tot,), EMISSIVITY_OCEAN, device=dev, dtype=dtype)
     emiss.index_copy_(0, terr_idx, emiss_l)
 
+    land_water: torch.Tensor | None = None
+    if want_land_water:
+        lw_t = land_water_flux_planes(
+            w_liq_t, bio_t.s_root_cap, f_org_t, rain_thru, melt_tot, e_soil,
+            torch.where(is_land_t, e_trans, z_t), dew_ground, dt,
+        )
+        land_water = torch.zeros((int(lw_t.shape[0]), n_tot), device=dev, dtype=dtype)
+        land_water.index_copy_(1, terr_idx, lw_t)
+
     return SurfaceFluxDiagnostics(
         shf=_merge2(shf_l, shf_o),
         lhf=_merge2(lhf_l, lhf_o),
@@ -3277,6 +3329,7 @@ def _step_surface_compacted_impl(
         an_net=_scatter_t(torch.where(is_land_t, two_leaf.an_net, z_t)),
         transp=_scatter_t(torch.where(is_land_t, e_trans, z_t)),
         runoff_sfc=_scatter_t(sfc_runoff_t),
+        land_water=land_water,
     )
 
 
@@ -3301,6 +3354,7 @@ def step_surface(
     dt: float,
     precomputed_albedos: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     dynamic_icesheet_active: bool = False,
+    want_land_water: bool = False,
 ) -> SurfaceFluxDiagnostics:
     """Advance land/snow/soil and ocean/sea-ice states by `dt` [s] and compute lower BCs."""
     is_ocean = sfc.surf_type == SURF_OCEAN
@@ -3331,6 +3385,7 @@ def step_surface(
             alb_vis_dir, alb_vis_dif, alb_nir_dir, alb_nir_dif,
             h_exp, lai_exp, a_sn, f_ice,
             dynamic_icesheet_active=dynamic_icesheet_active,
+            want_land_water=want_land_water,
         )
 
     # Vertically integrated root-zone plant-available liquid water & optimal stress beta (Holtzman et al., 2024; Gao et al., 2014)
@@ -3595,6 +3650,12 @@ def step_surface(
     # Advance 5-layer implicit Richards soil hydrology with dynamic rooting depth z_root(S_R)
     # (Clapp & Hornberger, 1978; Swenson et al., 2012; CLM5 Sec. 7.3-7.5; Holtzman et al., 2024)
     w_aq0 = getattr(sfc, "w_aquifer_mm", None)
+    land_water: torch.Tensor | None = None
+    if want_land_water:
+        land_water = land_water_flux_planes(
+            sfc.w_liq_soil, sfc.bio.s_root_cap, f_org0, rain_thru, melt_tot, e_soil,
+            torch.where(is_land, e_trans, torch.zeros_like(e_trans)), dew_ground, dt,
+        ) * is_terrestrial.to(e_soil.dtype)
     w_liq_hydro, sfc_runoff, sub_runoff, w_aq_next = step_multilayer_soil_hydrology(
         sfc.w_liq_soil, sfc.w_ice_soil, rain_thru, melt_tot, e_soil, e_trans, dew_ground,
         sfc.bio.s_root_cap, is_ice, dt,
@@ -3709,4 +3770,5 @@ def step_surface(
         an_net=an_out,
         transp=transp_out,
         runoff_sfc=torch.where(is_terrestrial, sfc_runoff, torch.zeros_like(sfc_runoff)),
+        land_water=land_water,
     )

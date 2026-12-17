@@ -2390,7 +2390,7 @@ R_{\mathrm{evap,ocn},x} &= \frac{\alpha_{\ell,\mathrm{sfc},x}^{-1} - h_s R_{0,x}
 \end{aligned} \tag{10.10}
 $$
 
-海面蒸発には Craig & Gordon (1965) および Merlivat & Jouzel (1979) の風速依存動的分別（滑面域 $U_{10} < 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=0.0060$、粗面域 $U_{10} \ge 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=\operatorname{clamp}(0.000285\,U_{10}+0.00082, 0.0028, 0.012)$、$k_{\mathrm{D}} = 0.88\,k_{18}$）を適用する。湿度 $h_s$ は海面水温 $T_{\mathrm{ocn}}$ における海水上の飽和に対する値、すなわちバルク蒸発 $E \propto q_{\mathrm{sat}}(T_{\mathrm{ocn}})(1 - h_s)$ を決める比とし（`ocean_surface_humidity`）、地表付近の気温基準の相対湿度は裸地土壌と落下雨滴にのみ用いる。陸面蒸発散は非分別蒸散（$1 - f_{\mathrm{bare}}$）と Craig–Gordon 分別を伴う裸地土壌蒸発（$f_{\mathrm{bare}} = \exp(-0.5\,\mathrm{LAI})$, $k_{18,\mathrm{soil}} = 0.0120$）に分離する。カラム内の同位体は保存的なフラックス形式で更新する。物理過程前後の水 $q \equiv q_n$ の変化を、地表蒸発 $E$、正味の層間フラックス $F$、正味凝結 $C$（対流圏 $z < 14\ \mathrm{km}$ に重み $w_k$, $\sum_k w_k = 1$ で配分）に分解し、それぞれの水フラックスに風上側の同位体比 $R_{\mathrm{up}}$ を乗せて、対角優位な三重対角系として陰的に解く（比のクランプは用いない）。降雪 $\delta^{18}\mathrm{O}_{\mathrm{snow}}, \delta\mathrm{D}_{\mathrm{snow}}$ を氷床コア比較用診断場へ上限 $\mathrm{SWE}_{\max} = 1000\ \mathrm{kg\ m^{-2}}$ で質量加重積算する：
+海面蒸発には Craig & Gordon (1965) および Merlivat & Jouzel (1979) の風速依存動的分別（滑面域 $U_{10} < 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=0.0060$、粗面域 $U_{10} \ge 7\ \mathrm{m\ s^{-1}}$ で $k_{18}=\operatorname{clamp}(0.000285\,U_{10}+0.00082, 0.0028, 0.012)$、$k_{\mathrm{D}} = 0.88\,k_{18}$）を適用する。湿度 $h_s$ は海面水温 $T_{\mathrm{ocn}}$ における海水上の飽和に対する値、すなわちバルク蒸発 $E \propto q_{\mathrm{sat}}(T_{\mathrm{ocn}})(1 - h_s)$ を決める比とし（`ocean_surface_humidity`）、地表付近の気温基準の相対湿度は、雲底下の落下雨滴と、本体の陸の水収支を渡さない呼び出しにのみ用いる。陸面蒸発散は、本体が蒸発させる供給源（樹冠水、積雪、根の吸水、Craig–Gordon 分別を伴う土壌蒸発、$k_{18,\mathrm{soil}} = 0.0120$）ごとに分け、同位体比は (10.19)〜(10.25) の予報変数とする。本体の陸の水収支を渡さない呼び出しだけは、葉面積による配分（$f_{\mathrm{bare}} = \exp(-0.5\,\mathrm{LAI})$）を使う。カラム内の同位体は保存的なフラックス形式で更新する。物理過程前後の水 $q \equiv q_n$ の変化を、地表蒸発 $E$、正味の層間フラックス $F$、正味凝結 $C$（対流圏 $z < 14\ \mathrm{km}$ に重み $w_k$, $\sum_k w_k = 1$ で配分）に分解し、それぞれの水フラックスに風上側の同位体比 $R_{\mathrm{up}}$ を乗せて、対角優位な三重対角系として陰的に解く（比のクランプは用いない）。降雪 $\delta^{18}\mathrm{O}_{\mathrm{snow}}, \delta\mathrm{D}_{\mathrm{snow}}$ を氷床コア比較用診断場へ上限 $\mathrm{SWE}_{\max} = 1000\ \mathrm{kg\ m^{-2}}$ で質量加重積算する：
 
 $$
 \begin{aligned}
@@ -2460,7 +2460,62 @@ $$
 I^{n+1} - I^{\ast} = R_{\mathrm{evap}}E\Delta t - R_{\mathrm{precip}}P\Delta t - R_{\mathrm{cond}}S, \qquad S = (E - P)\Delta t - \sum_k \Delta m_k \tag{10.13}
 $$
 
-同位体は水蒸気と雲を合わせて運ぶ。水蒸気だけを運び、雲には行き先の水蒸気と平衡な値を与える方法は保存的でない。移流で入ってきた雲の値が毎ステップ付け直され、低温の雲層で比に分別係数が繰り返し掛かるためである。移流では、同位体と同じ FCT・渦混合を施した随伴量 $q_n^{\ast}$ を併せて輸送し、$R^{\ast} = q_n^{x}/q_n^{\ast}$ と上式の始値に用いる。海面と土壌の蒸発には最下層の全水量の $R$ を使う。これが水蒸気の $R$ と異なるのは霧があるときだけである。さらに FCT リミッタが湿度の急変域に作る偽の極値を、移流前の自セル・隣接セル・上下層の比の範囲へ制限し、超過分を同じカラム内へ質量保存で再配分する（CAAS; Bradley et al., 2019）。戻し先の余裕が足りないカラムでは全層の比を一律の倍率で調整し、雨滴による除去も雲底下各層の比に比例させるため、比は常に正に保たれる。実装は `limit_tracer_ratio_caas`・`mix_scalars_like_qn`（`src/aoba/scvt_dynamics.py`）、収支の検証は `tests/test_water_isotope_budget.py` にある。海水の同位体比は $R = 1$ に固定し、土壌水は直近の降水の $\delta$ の 0.85 倍で代用する。
+**陸の水の貯留**: 陸上の同位体は、本体自身の水収支に従う。樹冠水、積雪（樹冠上の雪を含む）、土壌 5 層（液体＋氷）、地下水の 8 つの貯留が予報変数の比を持つ（`x_land_18o`, `x_land_hdo`、$R - 1$ で保持）。地表ステップ前後の水量 $W$ [kg m⁻²]、樹冠通過雨 $T$、融雪 $M$、土壌蒸発 $E_{\mathrm{soil}}$、根の吸水 $U_j$、地面への液体の露 $D_{\mathrm{gnd}}$、流出は、本体の計算を変えずに受け取る（`LAND_WATER_PLANES`）。以下の項はすべて 1 ステップあたりの量である。蒸発は供給源ごとに分ける:
+
+$$
+\begin{aligned}
+E_{\mathrm{can}} &= W_{\mathrm{can}}^{n} + P_{\mathrm{rain}} - T - W_{\mathrm{can}}^{n+1}, \qquad E_{\mathrm{snw}} = W_{\mathrm{snw}}^{n} + P_{\mathrm{snow}} - M - R_{\mathrm{ice}} - W_{\mathrm{snw}}^{n+1}, \\
+R_{\mathrm{evap,land}}E &= R_{\mathrm{can}}E_{\mathrm{can}}^{+} + R_{\mathrm{snw}}E_{\mathrm{snw}}^{+} + \sum_j R_j U_j + R_{\mathrm{soil}}^{\mathrm{e}}E_{\mathrm{soil}} + R_{\mathrm{aq}}E_{\mathrm{oth}}^{+} - \alpha_{\mathrm{eff}}(T_s)\,R_0\,D
+\end{aligned} \tag{10.19}
+$$
+
+上付きの $+$ と $-$ は正の部分と、負の部分の大きさを表し、$D$ は露と霜の合計である。遮断水、積雪、根の吸水は、そのステップの降水と混ざった後の貯留の比で出ていく。$E_{\mathrm{oth}}$ はこれらの貯留と湖のどちらにも属さない蒸発で、丸め誤差を除いてゼロであり、地下水の比を与える。湖の蒸発は (10.23) で別に加える。氷床の裸氷は積雪の比で昇華する。土壌蒸発には、最上層に対する Craig & Gordon (1965) を、その層の比 $R_1$ について陰的に用いる（$m'$ は層に残る水量）:
+
+$$
+R_{\mathrm{soil}}^{\mathrm{e}} = \frac{a\,(m' + E_{\mathrm{soil}})\,R_1 - b\,m' R_0}{m' + a E_{\mathrm{soil}}}, \qquad a = \frac{1-k_{\mathrm{soil}}}{(1-h)\,\alpha_\ell(T_s)}, \qquad b = \frac{(1-k_{\mathrm{soil}})\,h}{1-h}, \qquad h = \operatorname{clamp}\!\left(\frac{q_{v,0}}{q_{\mathrm{sat}}(T_s,p_s)},\ 0.25,\ 0.94\right) \tag{10.20}
+$$
+
+そのため、完全に乾く層は、持っていた同位体をちょうどすべて放出する。$R_{\mathrm{evap,land}}$ は $R_0$ の 1 次式で、(10.11) に陰的に入るので、大気が得る量は陸が失う量と厳密に一致する。次に、蒸発と吸水の後に残る水量 $m_j$ から土壌を進める。層 $j$ の下面の下向き流量 $G_j$ は、本体の各層の収支から地下水（第 6 層、$R_{\mathrm{sub}}$ で流出）まで順に求まり、出ていく層の比を運ぶ:
+
+$$
+\begin{aligned}
+G_0 &= T + M + D_{\mathrm{gnd}} - R_{\mathrm{sfc}}, \qquad G_{j} = G_{j-1} - (W_j^{n+1} - m_j), \\
+W_j^{n+1}R_j^{n+1} &= m_j R_j^{\ast} + G_{j-1}^{+}R_{j-1}^{n+1} - G_{j-1}^{-}R_{j}^{n+1} - G_j^{+}R_j^{n+1} + G_j^{-}R_{j+1}^{n+1}
+\end{aligned} \tag{10.21}
+$$
+
+第 1 層の $R_{j-1}$ は地面に達した水の比である。地表流出も同じ比を持つが、飽和してあふれた分は最上層の比で出ていく。これにより、陸の収支は丸め誤差まで閉じる:
+
+$$
+\sum_s \big(W_s R_s\big)^{n+1} - \sum_s \big(W_s R_s\big)^{n} = R_{\mathrm{precip}}P - R_{\mathrm{evap,land}}E - R_{\mathrm{runoff}}\,(R_{\mathrm{sfc}} + R_{\mathrm{sub}} + R_{\mathrm{ice}}) \tag{10.22}
+$$
+
+降水は量に比例して入るので、ほぼ蒸発しきった小雨は土壌にほとんど影響しない。観測に合わせた係数はない。陸の比を持たない再開ファイルから始める場合は、すべての貯留を $\delta^{18}\mathrm{O} = 0.69\,T - 13.6$（Dansgaard, 1964。$T$ [°C] は深部地温、上限 −4‰）と $\delta\mathrm{D} = 8\,\delta^{18}\mathrm{O} + 10$ で初期化する。深さ約 1 m より下の土壌と地下水には、この初期値の影響が数年残る。本体の陸の水収支を渡さない呼び出しでは、上記の葉面積による配分と $R_{\mathrm{soil}} = 1 + 0.85\times 10^{-3}\,\delta_{\mathrm{precip}}$ の近似を使う。
+
+**湖、河川、灌漑**: 湖水（液体、氷、湖氷上の雪をまとめた、よく混合した 1 つの貯留 $W_{\mathrm{lake}}$ [格子平均 kg m⁻²]）と、各格子の河道貯留（$S$ [kg]）は、予報変数の同位体比（`x_lake_18o`、`x_river_18o` と HDO の同名変数。$R - 1$ で保持）をもつ。湖面への降水、湖面蒸発、流出、河道からの流出、湖の越流、灌漑は、本体の値（`INLAND_WATER_PLANES`）をそのまま使う。降水はまず湖全体と混ざり、開水面は Craig & Gordon (1965) に従って蒸発する:
+
+$$
+\begin{aligned}
+R_{\mathrm{lake}}^{\mathrm{e}} &= \frac{a\,(m' + E_{\mathrm{lake}})\,R_{\mathrm{lake}}^{\ast} - b\,m' R_0}{m' + a E_{\mathrm{lake}}}, \qquad R_{\mathrm{lake}}^{\ast} = R_{\mathrm{lake}}^{n} + \frac{P_{\mathrm{lake}}}{W_{\mathrm{lake}}' + E_{\mathrm{lake}}}\,(R_{\mathrm{precip}} - R_{\mathrm{lake}}^{n})
+\end{aligned} \tag{10.23}
+$$
+
+$m' = W_{\mathrm{lake}}'$ は地表過程のステップ後の湖水量である。$a$ と $b$ は (10.20) と同じ形で、動的分別係数には海洋と同じ開水面の $k_{18}(U_{10})$ を、$\alpha_\ell$ と $h$（0.05〜0.94 に制限）には湖面温度での値を使う。氷に覆われた湖は分別なしで昇華し、露と霜は平衡で生じる。このフラックスは $R_0$ について線形なので、陸と同じく (10.11) に陰的に入る。流出 $L$ の比は (10.22) の陸の流出の比である。湖盆のある格子では、流出は上流からの河川水とともに湖へ入り、それ以外では河道へ入る（$L_{\mathrm{ch}}$）。河道からの流出 $O$ は格子内の流出が混ざった後の比で、湖の越流 $Q_{\mathrm{spill}}$ はすべての流入が混ざった後の比で出ていく:
+
+$$
+R_{\mathrm{riv}}^{\ast} = \frac{S^{n}R_{\mathrm{riv}}^{n} + L_{\mathrm{ch}}R_{\mathrm{runoff}}}{S^{n} + L_{\mathrm{ch}}}, \qquad
+S^{n+1}R_{\mathrm{riv}}^{n+1} = (S^{n} + L_{\mathrm{ch}} - O)\,R_{\mathrm{riv}}^{\ast} + \sum_{\mathrm{up}} O_{\mathrm{up}}R_{\mathrm{riv,up}}^{\ast} + Q_{\mathrm{spill}}R_{\mathrm{lake}}^{n+1} \tag{10.24}
+$$
+
+上流からの河川水が河道へ入るのは、湖盆のない格子だけである。灌漑 $I$ は $S^{n+1}$ から取水され、河川水として上 2 層の土壌に混ざる。全球の収支は丸め誤差の範囲で閉じる:
+
+$$
+\sum_{\mathrm{cells}}\Delta\big(W_{\mathrm{lake}}R_{\mathrm{lake}} + S R_{\mathrm{riv}}\big) = \sum_{\mathrm{cells}}\big(R_{\mathrm{precip}}P_{\mathrm{lake}} - R_{\mathrm{lake}}^{\mathrm{e}}E_{\mathrm{lake}} + R_{\mathrm{runoff}}L\big) - \sum_{\mathrm{sea}} R_{\mathrm{riv}}O_{\mathrm{up}} - \sum_{\mathrm{cells}} R_{\mathrm{riv}}I \tag{10.25}
+$$
+
+深い湖が 1 ステップで受ける変化は、単精度で表した比の刻みより小さい。そのため、湖の比は補償付き加算で更新する。どちらの貯留も陸の貯留と同じ初期値から始まり、大きな湖には滞留時間のあいだ初期値の影響が残る。氷の流出と氷山分離は直接海へ入り、河道は通らない。海の格子の `x_river` は河川流入の比を表すが、海水は $R = 1$ のままで、流入に応答しない。
+
+同位体は水蒸気と雲を合わせて運ぶ。水蒸気だけを運び、雲には行き先の水蒸気と平衡な値を与える方法は保存的でない。移流で入ってきた雲の値が毎ステップ付け直され、低温の雲層で比に分別係数が繰り返し掛かるためである。移流では、同位体と同じ FCT・渦混合を施した随伴量 $q_n^{\ast}$ を併せて輸送し、$R^{\ast} = q_n^{x}/q_n^{\ast}$ と上式の始値に用いる。海面と土壌の蒸発には最下層の全水量の $R$ を使う。これが水蒸気の $R$ と異なるのは霧があるときだけである。さらに FCT リミッタが湿度の急変域に作る偽の極値を、移流前の自セル・隣接セル・上下層の比の範囲へ制限し、超過分を同じカラム内へ質量保存で再配分する（CAAS; Bradley et al., 2019）。戻し先の余裕が足りないカラムでは全層の比を一律の倍率で調整し、雨滴による除去も雲底下各層の比に比例させるため、比は常に正に保たれる。実装は `limit_tracer_ratio_caas`・`mix_scalars_like_qn`（`src/aoba/scvt_dynamics.py`）、収支の検証は `tests/test_water_isotope_budget.py` にある。海水の同位体比は $R = 1$ に固定する。
 
 降水の観測と比べるため、`monthly.zarr` には毎ステップ積算した降水量重みつき平均 $\overline{\delta} = \sum P\delta / \sum P$（`d18o_precip_pw_permil`・`dd_precip_pw_permil`・`dexcess_precip_pw_permil`。降水がなかった格子は NaN）と、その重み `precip_iso_mm_day` を出力する。複数の月をまとめるときは、`precip_iso_mm_day` に月の長さを掛けた値で重みづけする。従来の `d18o_precip_permil` は標本の単純平均なので、観測との比較には使わない。
 

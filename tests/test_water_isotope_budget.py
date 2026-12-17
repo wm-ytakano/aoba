@@ -448,3 +448,355 @@ def test_gpu_closure_fluxes_and_convective_kernel_match_pytorch(monkeypatch: pyt
         assert (1000.0 * (out_g[i] - out_c[i]) / ref["q_n"])[wet].abs().max() < tol
     for i, tol in ((2, 0.02), (3, 0.1), (5, 0.02), (6, 0.1)):
         assert (out_g[i] - out_c[i]).abs().max() < tol
+
+
+# --- Land water stores -------------------------------------------------------------------------------------------------
+
+def _land_host(n_steps: int = 12, nc: int = 240, dev: str = "cpu", seed: int = 3):
+    """Run the host surface step over varied land and ice tiles; yield `(LAND_WATER_PLANES, evap, surf_type)` per step."""
+    from aoba.surface import SURF_ICESHEET, init_surface_state, land_water_stores, step_surface
+
+    g = torch.Generator().manual_seed(seed)
+    u = lambda: torch.rand(nc, generator=g)  # noqa: E731
+    surf = torch.full((nc,), SURF_LAND, dtype=torch.int64)
+    surf[::8], surf[1::8] = SURF_ICESHEET, SURF_OCEAN
+    sfc = init_surface_state(surf.to(dev), t_init=285.0)
+    t_air = 250.0 + 55.0 * u()
+    sfc.t_soil = (t_air.to(dev) + 2.0).unsqueeze(0).repeat(5, 1)
+    sfc.w_liq_soil = (0.03 + 0.40 * torch.rand(5, nc, generator=g)).to(dev)
+    sfc.w_ice_soil = torch.zeros_like(sfc.w_liq_soil)
+    sfc.swe_land = torch.where(t_air < 275.0, 30.0 * u(), torch.zeros(nc)).to(dev)
+    sfc.w_snow_canopy, sfc.w_canopy = torch.zeros(nc, device=dev), torch.zeros(nc, device=dev)
+    sfc.w_aquifer_mm = torch.where(surf == SURF_LAND, 4900.0 * u(), torch.zeros(nc)).to(dev)
+    sfc.f_org_soil = torch.zeros_like(sfc.w_liq_soil)
+    rh = 0.2 + 0.9 * u()
+    from aoba.thermodynamics import qsat_mixed
+
+    p1, ps, z = torch.full((nc,), 9.96e4), torch.full((nc,), 1.0e5), torch.full((nc,), 30.0)
+    qv = rh * qsat_mixed(t_air, p1)[0]
+    wind, sw, mu = 1.0 + 8.0 * u(), 350.0 * u(), torch.full((nc,), 0.5)
+    for i in range(n_steps):
+        pr = torch.where(u() < 0.4, 3.0e-3 * u() ** 3, torch.zeros(nc))
+        warm = (t_air > 273.0).float()
+        x = [v.to(dev) for v in (pr * warm, pr * (1.0 - warm))]
+        old = land_water_stores(sfc)
+        d = step_surface(
+            sfc, *[v.to(dev) for v in (wind, 0.3 * wind, t_air, qv, p1, ps, z, 0.3 * sw, 0.2 * sw, 0.3 * sw, 0.2 * sw,
+                                       5.67e-8 * 0.8 * t_air**4)], *x, mu.to(dev), 300.0, 720.0, want_land_water=True,
+        )
+        lw = wi.pack_land_water(
+            old, land_water_stores(sfc), *x, d.land_water, d.runoff_sfc, d.runoff_total, d.runoff_ice, 720.0,
+        )
+        yield lw, d.evap, surf.to(dev), t_air.to(dev), rh.to(dev)
+
+
+def _land_step(x, lw, evap, surf, t, h, x_p, x_0, kappa=True):
+    from aoba.surface import SURF_ICESHEET
+
+    ice = surf == SURF_ICESHEET
+    _, _, a, _ = wi.equilibrium_fractionation_factors(t)
+    a_e = wi.equilibrium_fractionation_factors(t)[0]
+    one = torch.ones_like(a)
+    src = wi._land_isotope_sources(
+        x, lw, x_p, a if kappa else one, a_e if kappa else one, wi.K_KIN_18O_SOIL if kappa else 0.0, h, evap * 720.0, ice
+    )
+    x_new, ro, ro_ice = wi._land_isotope_update(x, lw, src, x_0, ice)
+    return src, x_new, ro + ro_ice
+
+
+def test_host_land_budget_is_fully_attributed() -> None:
+    """Canopy, snow, soil and transpiration add up to the host's evaporation, and the soil fluxes end in the aquifer."""
+    nl = wi.N_LAND_STORES
+    for lw, evap, surf, t, h in _land_host():
+        lw, evap = lw.double(), evap.double()
+        land = surf == SURF_LAND
+        w0, w1, f = lw[:nl], lw[nl:2 * nl], lw[2 * nl:]
+        src, _, _ = _land_step(torch.zeros_like(w0), lw, evap, surf, t.double(), h.double(), evap * 0.0, evap * 0.0)
+        e_known = src["e_can"] + src["e_snw"] + f[4] + f[6:11].sum(0) - f[5]
+        assert (e_known - evap * 720.0)[land].abs().max() < 2.0e-3  # [kg m^-2], single-precision host stores
+        storage = (w1 - w0).sum(0) - (f[0] + f[1] - evap * 720.0 - f[11] - f[12] - f[13])
+        assert storage[land].abs().max() < 3.0e-3
+
+
+def test_land_stores_close_the_isotope_budget() -> None:
+    g = torch.Generator().manual_seed(9)
+    nl = wi.N_LAND_STORES
+    x = None
+    for lw, evap, surf, t, h in _land_host(40):
+        lw, evap, t, h = lw.double(), evap.double(), t.double(), h.double()
+        nc = evap.shape[0]
+        land = surf == SURF_LAND
+        # Remove the rounding of the host budget so that isotopes can be checked to double precision
+        w0, w1, f = lw[:nl], lw[nl:2 * nl], lw[2 * nl:]
+        miss = (w1 - w0).sum(0) - (f[0] + f[1] - evap * 720.0 - f[11] - f[12] - f[13])
+        evap = evap - torch.where(land, miss, torch.zeros_like(miss)) / 720.0
+        if x is None:
+            x = -0.012 - 0.01 * torch.rand(nl, nc, generator=g, dtype=torch.float64)
+        x_p = -0.02 + 0.015 * torch.rand(nc, generator=g, dtype=torch.float64)
+        x_0 = -0.03 + 0.015 * torch.rand(nc, generator=g, dtype=torch.float64)
+        src, x_new, ro = _land_step(x, lw, evap, surf, t, h, x_p, x_0)
+        gain = (w1 * x_new - w0 * x).sum(0)
+        flux = (f[0] + f[1]) * x_p - (src["s"] - src["b"] * x_0) - ro
+        # Water the host evaporates beyond its stores carries the aquifer ratio without being drawn from it
+        spare = (evap * 720.0 - (src["e_can"] + src["e_snw"] + f[4] + f[6:11].sum(0) - f[5])) * x[-1]
+        assert (gain - flux - spare)[land].abs().max() < 1.0e-4, (gain - flux - spare)[land].abs().max()
+        x = x_new
+    d18 = 1000.0 * x[:, land]
+    assert torch.isfinite(x).all() and d18.max() < 40.0 and d18.min() > -45.0
+
+
+def test_land_preserves_a_uniform_ratio_without_fractionation() -> None:
+    for lw, evap, surf, t, h in _land_host(6):
+        one = torch.full_like(evap, -0.015)
+        x = one.unsqueeze(0).repeat(wi.N_LAND_STORES, 1)
+        src, x_new, _ = _land_step(x, lw, evap, surf, t, h, one, one, kappa=False)
+        assert (x_new - x).abs().max() < 1.0e-6
+        assert (src["s"] - src["b"] * one - one * evap * 720.0).abs().max() < 1.0e-6
+
+
+def test_water_that_evaporates_completely_takes_all_its_isotopes() -> None:
+    """The last water of a drying top layer leaves with exactly the isotopes it held, whatever the humidity."""
+    nl = wi.N_LAND_STORES
+    lw = torch.zeros(2 * nl + 14, 3, dtype=torch.float64)
+    lw[2], lw[2 * nl + 4] = 2.0, torch.tensor([2.0, 1.0, 0.0], dtype=torch.float64)  # old top layer, soil evaporation
+    lw[nl + 2] = lw[2] - lw[2 * nl + 4]
+    surf, x = torch.full((3,), SURF_LAND), torch.full((nl, 3), -0.01, dtype=torch.float64)
+    t, h, x_0 = (torch.full((3,), v, dtype=torch.float64) for v in (295.0, 0.5, -0.02))
+    src, x_new, _ = _land_step(x, lw, lw[2 * nl + 4] / 720.0, surf, t, h, x_0, x_0)
+    flux = src["s"] - src["b"] * x_0
+    assert flux[0].item() == pytest.approx(2.0 * -0.01, abs=1.0e-12)
+    assert flux[1] < 1.0 * -0.01 and x_new[2, 1] > -0.01  # partial evaporation leaves heavier water behind
+    assert flux[2] == 0.0 and x_new[2, 2].item() == pytest.approx(-0.01, abs=1.0e-10)
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+def test_land_and_atmosphere_exchange_the_same_isotopes(dtype: torch.dtype) -> None:
+    """What the land stores lose by evaporation and dew is exactly what the column gains."""
+    nl = wi.N_LAND_STORES
+    for lw, evap, surf, t, h in _land_host(4):
+        nc = evap.shape[0]
+        lw, evap = lw.to(dtype), evap.to(dtype)
+        c = _columns(nc, dtype)
+        dm = c["rho_d"] * c["dz_c"]
+        c["q_n"] = c["qn_old"].clone()
+        c["q_n"][0] += evap * 720.0 / dm[0]
+        keep = c["q_n"][0] > 0.3 * c["qn_old"][0]
+        iso = wi.init_water_isotope_state(c["qn_old"])
+        iso.q_n_18o, iso.q_n_hdo = c["q_n_18o"].clone(), c["q_n_hdo"].clone()
+        wi.init_land_isotopes(iso, t.to(dtype))
+        x0 = iso.x_land_18o.clone()
+        zero = torch.zeros_like(evap)
+        wi.step_water_isotopes(
+            iso, c["q_n"], c["temp_c"], c["rho_d"], c["dz_c"], surf.int(), t.to(dtype), evap, zero, zero, 720.0,
+            rh_sfc=c["rh"], u10_cell=c["u10"], lai_cell=c["lai"], qn_old=c["qn_old"], land_water=lw, h_land=h.to(dtype),
+        )
+        gained = ((iso.q_n_18o - c["q_n_18o"]) * dm).sum(0) - evap * 720.0  # anomaly flux into the column
+        x_low = iso.q_n_18o[0] / c["q_n"][0] - 1.0
+        _, _, ro = _land_step(x0, lw, evap, surf, t.to(dtype), h.to(dtype), 1.0e-3 * -5.0 + zero, x_low)
+        f = lw[2 * nl:]
+        lost = -(lw[nl:2 * nl] * iso.x_land_18o - lw[:nl] * x0).sum(0) + (f[0] + f[1]) * -5.0e-3 - ro
+        ok = keep & (surf == SURF_LAND)
+        assert ok.sum() > 50
+        tol = 1.0e-4  # rounding of the host's single-precision stores times the ratio anomaly
+        assert (gained - lost)[ok].abs().max() < tol, (gained - lost)[ok].abs().max()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_land_isotopes_match_between_gpu_and_cpu() -> None:
+    lw, evap, surf, t, h = next(iter(_land_host(1)))
+    nc = evap.shape[0]
+    c = _columns(nc, torch.float32, seed=2)
+    c["q_n"] = c["qn_old"].clone()
+    dm0 = (c["rho_d"] * c["dz_c"])[0]
+    evap = torch.maximum(evap, -0.2 * c["q_n"][0] * dm0 / 720.0)
+    c["q_n"][0] += evap * 720.0 / dm0
+    res = []
+    for dev in ("cpu", "cuda"):
+        x = {k: v.to(dev) for k, v in c.items()}
+        iso = wi.init_water_isotope_state(x["qn_old"])
+        iso.q_n_18o, iso.q_n_hdo = x["q_n_18o"].clone(), x["q_n_hdo"].clone()
+        wi.init_land_isotopes(iso, t.to(dev))
+        wi.step_water_isotopes(
+            iso, x["q_n"], x["temp_c"], x["rho_d"], x["dz_c"], surf.int().to(dev), t.to(dev), evap.to(dev), x["rain"],
+            x["snow"], 720.0, rh_sfc=x["rh"], u10_cell=x["u10"], lai_cell=x["lai"], qn_old=x["qn_old"],
+            land_water=lw.to(dev), h_land=h.to(dev),
+        )
+        res.append(iso)
+    a, b = res
+    assert (1000.0 * (b.q_n_18o.cpu() - a.q_n_18o) / c["q_n"]).abs().max() < 0.01
+    assert (1000.0 * (b.q_n_hdo.cpu() - a.q_n_hdo) / c["q_n"]).abs().max() < 0.05
+    assert (1000.0 * (b.x_land_18o.cpu() - a.x_land_18o)).abs().max() < 0.01
+    assert (1000.0 * (b.x_land_hdo.cpu() - a.x_land_hdo)).abs().max() < 0.05
+
+
+# ---------------------------------------------------------------------------
+# Lakes, rivers and irrigation
+# ---------------------------------------------------------------------------
+def _inland_host(n_steps: int = 60, nc: int = 200, dtype: torch.dtype = torch.float64, lakes: bool = True, seed: int = 5):
+    """Route runoff through the host's rivers and lakes; yield the land and inland water planes of every step.
+
+    Cells drain to the next one, every tenth cell is sea. A third of the land cells are basins, some of them closed.
+    """
+    from types import SimpleNamespace
+
+    from aoba.lakes import H_LAKE_MIN_ACTIVE
+    from aoba.river_routing import RiverRoutingState, step_river_routing_voronoi
+
+    assert H_LAKE_MIN_ACTIVE > 0.0
+    g = torch.Generator().manual_seed(seed)
+    u = lambda: torch.rand(nc, generator=g, dtype=dtype)  # noqa: E731
+    z = torch.zeros(nc, dtype=dtype)
+    sea = torch.arange(nc) % 10 == 9
+    area = 1.0e10 * (1.0 + u())
+    river = RiverRoutingState(
+        downstream_idx=torch.where(sea, torch.arange(nc), torch.arange(nc) + 1), reach_len_m=z + 1.0e5,
+        channel_slope=z + 1.0e-3, flow_vel_ms=0.3 + u(), drain_area_m2=area, is_land_river=~sea, storage_kg=z.clone(),
+        storage_comp=z.clone(), discharge_m3s=z.clone(), mouth_flux_kgm2s=z.clone(),
+    )
+    basin = (~sea) & (u() < 0.33) if lakes else torch.zeros(nc, dtype=torch.bool)
+    f = torch.where(basin, 0.05 + 0.3 * u(), z)
+    cap = torch.where(basin, f * area * (2.0 + 30.0 * u()), z)
+    lake = SimpleNamespace(
+        f_lake=f, v_cap_m3=cap, v_lake_m3=cap * torch.where(u() < 0.5, 1.0 + z, 0.2 + z), v_lake_comp=z.clone(),
+        evap=z.clone(), swe_ice=z.clone(), t_ice=z + 268.0, t_ml=275.0 + 25.0 * u(),
+    )
+    frozen = ((u() < 0.2) & basin).to(dtype)
+    nl = wi.N_LAND_STORES
+    for _ in range(n_steps):
+        rec: dict[str, torch.Tensor] = {}
+        p, lake.evap = 2.0e-4 * u() ** 4, 2.0e-4 * (u() - 0.2)
+        w_before = 1000.0 * lake.v_lake_m3 / area
+        s_before = river.storage_kg.clone()
+        lake.v_lake_m3 = lake.v_lake_m3 + f * (p - lake.evap) * 720.0 * area / 1000.0
+        rec.update(wi.lake_water_record(lake, p, f, frozen, area, 720.0))
+        run = torch.where(sea, z, 3.0e-4 * u() ** 3)
+        mouth = step_river_routing_voronoi(river, run, area, 720.0, lake_state=lake if lakes else None, record=rec)
+        rec["irrig_0"], rec["irrig_1"] = (torch.minimum(0.2 * u(), 0.1 * river.storage_kg / area) for _ in range(2))
+        river.storage_kg = river.storage_kg - (rec["irrig_0"] + rec["irrig_1"]) * area
+        lw = torch.zeros(2 * nl + 14, nc, dtype=dtype)
+        lw[nl + 2], lw[nl + 3] = 5.0 + 10.0 * u(), 20.0 + 30.0 * u()
+        lw[2 * nl + 11], lw[2 * nl + 12] = 0.6 * run * 720.0, 0.4 * run * 720.0
+        yield dict(
+            lw=lw, inland=wi.pack_inland_water(rec, area), ds=river.downstream_idx, area=area, sea=sea, mouth=mouth * 720.0,
+            lake=(w_before, 1000.0 * lake.v_lake_m3 / area), river=(s_before / area, river.storage_kg / area), f=f,
+        )
+
+
+def _inland_step(h, x_lake, x_river, x_land, x_p, x_ro, x_0, hum, kappa: bool = True):
+    inland, lw, nl = h["inland"], h["lw"], wi.N_LAND_STORES
+    a_i, _, a_l, _ = wi.equilibrium_fractionation_factors(inland[3])
+    one = torch.ones_like(a_l)
+    src = wi._lake_isotope_sources(
+        x_lake, inland, x_p, a_l if kappa else one, a_i if kappa else one, wi.K_KIN_18O_SMOOTH * kappa * one, hum
+    )
+    ro = (lw[2 * nl + 11] + lw[2 * nl + 12]) * x_ro
+    return src, *wi._inland_isotope_update(x_lake, x_river, x_land, lw, inland, src, x_0, ro, h["ds"])
+
+
+@pytest.mark.parametrize("lakes", [True, False])
+def test_lakes_and_rivers_close_the_isotope_budget(lakes: bool) -> None:
+    """Global isotopes of lakes, channels and soil change by rain, evaporation, runoff and what reaches the sea."""
+    g = torch.Generator().manual_seed(1)
+    x_lake = x_river = x_land = None
+    nl = wi.N_LAND_STORES
+    for h in _inland_host(lakes=lakes):
+        nc = h["area"].shape[0]
+        u = lambda: torch.rand(nc, generator=g, dtype=torch.float64)  # noqa: E731
+        if x_lake is None:
+            x_lake, x_river = torch.stack([-0.02 * u(), 0.0 * u()]), -0.02 * u()
+            x_land = -0.02 * torch.rand(nl, nc, generator=g, dtype=torch.float64)
+        x_p, x_ro, x_0 = -0.02 * u(), -0.02 * u(), -0.03 + 0.01 * u()
+        src, xl, xr, xs = _inland_step(h, x_lake, x_river, x_land, x_p, x_ro, x_0, 0.2 + 0.6 * u())
+        inl, a, w_top = h["inland"], h["area"], h["lw"][nl + 2: nl + 4]
+        tot = lambda x: (x * a).sum().item()  # noqa: E731
+        irr = inl[10:12]
+        before = tot(h["lake"][0] * x_lake.sum(0)) + tot(h["river"][0] * x_river) + tot((w_top * x_land[2:4]).sum(0))
+        after = tot(h["lake"][1] * xl.sum(0)) + tot(h["river"][1] * xr) + tot(((w_top + irr) * xs[2:4]).sum(0))
+        flux = tot(inl[1] * x_p) - tot(src["s"] - src["b"] * x_0) + tot(inl[7] / a * x_ro) - tot(h["mouth"] * xr)
+        assert abs(after - before - flux) < 1.0e-10 * a.sum().item()
+        x_lake, x_river, x_land = xl, xr, xs
+    for x in (x_lake, x_river, x_land):
+        assert torch.isfinite(x).all() and x.max() < 0.05 and x.min() > -0.06
+
+
+def test_lakes_and_rivers_preserve_a_uniform_ratio_without_fractionation() -> None:
+    for h in _inland_host(8):
+        one = torch.full_like(h["area"], -0.015)
+        x_lake, x_land = torch.stack([one, 0.0 * one]), one.unsqueeze(0).repeat(wi.N_LAND_STORES, 1)
+        src, xl, xr, xs = _inland_step(h, x_lake, one, x_land, one, one, one, 0.5 + 0.0 * one, kappa=False)
+        for x in (xl[0], xr, xs):
+            assert (x - one).abs().max() < 1.0e-12
+        assert (src["s"] - src["b"] * one - one * h["inland"][2]).abs().max() < 1.0e-12
+
+
+def test_closed_lake_reaches_the_craig_gordon_steady_state() -> None:
+    """A lake fed by rivers that loses water only by evaporation ends where evaporation returns the ratio of the inflow."""
+    inland = torch.zeros(len(wi.INLAND_WATER_PLANES), 2, dtype=torch.float64)
+    inland[0], inland[2], inland[3] = 500.0 - 2.0, 2.0, 295.0                  # lake water after evaporation [kg m^-2]
+    inland[5], inland[12] = torch.tensor([1.0, 0.0]), 1.0
+    inland[7] = torch.tensor([2.0, 0.0], dtype=torch.float64)                  # cell 0 is the lake, cell 1 the sea
+    lw = torch.zeros(2 * wi.N_LAND_STORES + 14, 2, dtype=torch.float64)
+    lw[2 * wi.N_LAND_STORES + 11] = inland[7]
+    h = dict(inland=inland, lw=lw, ds=torch.tensor([1, 1]))
+    x_in, x_0, hum = (torch.full((2,), v, dtype=torch.float64) for v in (-0.008, -0.018, 0.6))
+    x_lake, x_river = torch.zeros(2, 2, dtype=torch.float64), torch.zeros(2, dtype=torch.float64)
+    x_land = torch.zeros(wi.N_LAND_STORES, 2, dtype=torch.float64)
+    for _ in range(4000):
+        _, x_lake, x_river, x_land = _inland_step(h, x_lake, x_river, x_land, x_in, x_in, x_0, hum)
+    alpha = wi.equilibrium_fractionation_factors(inland[3])[2][0]
+    k = wi.K_KIN_18O_SMOOTH
+    r = alpha * ((1.0 - 0.6) * (1.0 + x_in[0]) / (1.0 - k) + 0.6 * (1.0 + x_0[0]))
+    # One step replaces 2 of 500 kg m^-2, which shifts the discrete state by up to 2 / 500 of the inflow-lake contrast
+    assert (1.0 + x_lake[0, 0]).item() == pytest.approx(r.item(), abs=4.0e-5)
+    assert x_lake[0, 0] > x_in[0] + 0.005
+
+
+def test_deep_lake_keeps_small_changes_in_single_precision() -> None:
+    """One step changes a deep lake by less than the spacing of its single-precision ratio; the changes must add up."""
+    end = []
+    for dtype in (torch.float32, torch.float64):
+        inland = torch.zeros(len(wi.INLAND_WATER_PLANES), 1, dtype=dtype)
+        inland[0], inland[1], inland[3], inland[12] = 1.0e5, 0.03, 285.0, 1.0e10  # 100 m deep, 3.6 mm per day
+        h = dict(inland=inland, lw=torch.zeros(2 * wi.N_LAND_STORES + 14, 1, dtype=dtype), ds=torch.tensor([0]))
+        c = lambda v: torch.full((1,), v, dtype=dtype)  # noqa: E731
+        x_lake, x_land = torch.stack([c(-0.010), c(0.0)]), torch.zeros(wi.N_LAND_STORES, 1, dtype=dtype)
+        for _ in range(5000):
+            _, x_lake, _, _ = _inland_step(h, x_lake, c(0.0), x_land, c(-0.012), c(0.0), c(-0.02), c(0.6))
+        end.append(x_lake.double().sum().item())
+    assert end[1] + 0.010 < -2.0e-6
+    assert end[0] + 0.010 == pytest.approx(end[1] + 0.010, rel=0.01)
+
+
+def test_land_lakes_and_atmosphere_exchange_the_same_isotopes() -> None:
+    """With a lake in the cell the column gains what land and lake lose, and the states of lake and river advance."""
+    nl = wi.N_LAND_STORES
+    h = next(iter(_inland_host(1)))
+    nc = h["area"].shape[0]
+    c = _columns(nc, torch.float64)
+    evap = h["inland"][2] / 720.0
+    dm = c["rho_d"] * c["dz_c"]
+    c["q_n"] = c["qn_old"].clone()
+    c["q_n"][0] += evap * 720.0 / dm[0]
+    iso = wi.init_water_isotope_state(c["qn_old"])
+    iso.q_n_18o, iso.q_n_hdo = c["q_n_18o"].clone(), c["q_n_hdo"].clone()
+    t = torch.full_like(evap, 288.0)
+    wi.init_land_isotopes(iso, t)
+    x0, zero, hum = iso.x_lake_18o.clone(), torch.zeros_like(evap), torch.full_like(evap, 0.6)
+    lw = h["lw"].clone()
+    lw[:nl] = lw[nl:2 * nl]
+    lw[3 - 1] += lw[2 * nl + 11] + lw[2 * nl + 12]
+    wi.step_water_isotopes(
+        iso, c["q_n"], c["temp_c"], c["rho_d"], c["dz_c"], torch.where(h["sea"], SURF_OCEAN, SURF_LAND).int(), t, evap, zero,
+        zero, 720.0, rh_sfc=c["rh"], u10_cell=c["u10"], lai_cell=c["lai"], qn_old=c["qn_old"], land_water=lw, h_land=hum,
+        inland_water=h["inland"], h_lake=hum, downstream_idx=h["ds"],
+    )
+    gained = ((iso.q_n_18o - c["q_n_18o"]) * dm).sum(0) - evap * 720.0
+    alpha_e, _, alpha_l, _ = wi.equilibrium_fractionation_factors(h["inland"][3])
+    src = wi._lake_isotope_sources(
+        x0, h["inland"], 1.0e-3 * iso.d18o_precip_permil, alpha_l, alpha_e, wi._k18_open_water(c["u10"], t), hum
+    )
+    lost = src["s"] - src["b"] * (iso.q_n_18o[0] / c["q_n"][0] - 1.0)
+    ok = h["f"] > 0.0
+    assert ok.sum() > 40
+    assert (gained - lost)[ok].abs().max() < 1.0e-6, (gained - lost)[ok].abs().max()
+    assert (iso.x_lake_18o != x0).any() and torch.isfinite(iso.x_lake_hdo).all() and torch.isfinite(iso.x_river_hdo).all()
