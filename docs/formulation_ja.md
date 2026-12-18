@@ -3904,6 +3904,36 @@ $$
 
 降水の観測と比べるため、`monthly.zarr` には毎ステップ積算した降水量重みつき平均 $\overline{\delta} = \sum P\delta / \sum P$（`d18o_precip_pw_permil`・`dd_precip_pw_permil`・`dexcess_precip_pw_permil`。降水がなかった格子は NaN）と、その重み `precip_iso_mm_day` を出力する。複数の月をまとめるときは、`precip_iso_mm_day` に月の長さを掛けた値で重みづけする。河川水と湖水は `d18o_river_permil`、`dd_river_permil`（流量 `river_discharge_m3s` で加重）と `d18o_lake_permil`、`dd_lake_permil` に出力する。従来の `d18o_precip_permil` は、1 日に数回の出力標本だけで降水加重した値である（$P < 0.05\ \mathrm{mm\ day^{-1}}$ では単純平均）。観測との比較には上記の変数を使う。
 
+### 10.8 同位体再解析のための ERA5 への大規模ナッジング (`src/aoba/era5_nudging.py`)
+
+同位体を観測と日々の単位で比べるため、大規模循環を再解析に拘束できる。方法は IsoGSM の歴史同位体実験（Yoshimura et al., 2008）にならう。同実験と同じく、寄せるのは水平風と気温だけである。水蒸気・雲・同位体は予報のままにするので、10.7 節の水と同位体の収支は本体のものと変わらない。SST と海氷は同じ再解析から与え（`ocean_mode = "prescribed_sst"`）、海水は $R = 1$ のままとする。
+
+参照データは公開 ARCO-ERA5 の ERA5（Hersbach et al., 2020）で、1.5°、6 時間ごと、50〜1000 hPa の 13 気圧面、1959〜2022 年を使う。`scripts/fetch_era5_nudging.py` が必要なチャンクだけを手元に複製し、`amip_sst_path` 用の SST と海氷密接度の日平均も書き出す。各ステップの最後、すべての物理過程の後に、前後 2 時刻の解析値 $u$、$v$、$T$ とジオポテンシャル $\Phi$ を格子中心へ双線形に、時間方向へ線形に内挿する。風は 3 次元直交座標のベクトルとして内挿するので、極で特別な扱いはいらない。さらに各気圧面の $\Phi/g$ を使い、各カラムでモデル層の高さ $z_k$ へ内挿する。最下層より下では、風は最下層の値をそのまま使い、気温は 6.5 K km⁻¹ の減率で外挿する。モデルとの差には次の重みを掛ける:
+
+$$
+\Delta X = w(z)\,\big(X^{\mathrm{ERA5}} - X\big), \qquad w(z) = \operatorname{clamp}\!\Big(\frac{z_{50} - z}{z_{50} - z_{100}},\,0,\,1\Big) \tag{10.28}
+$$
+
+重みは 100 hPa まで 1 で、50 hPa で 0 になる（$z_p$ は $p$ hPa 面の高さ）。この差の大規模成分だけを残す。セル面積 $A_i$ を求積の重みとして、全波数 $n \le n_c$ の正規直交実球面調和関数 $Y_j$ へ射影する:
+
+$$
+\mathcal{F}\Delta X_i = \sum_{j:\,n_j \le n_c} Y_j(\mathbf{r}_i) \sum_{l} \frac{4\pi A_l}{\sum_m A_m}\, Y_j(\mathbf{r}_l)\,\Delta X_l, \qquad n_c = \min\!\Big(\Big\lfloor \frac{2\pi R_E}{L} \Big\rfloor,\ \big\lfloor 0.7\sqrt{N_{\mathrm{cells}}} \big\rfloor\Big) \tag{10.29}
+$$
+
+$L$ は `nudging_scale_km` で、既定は Yoshimura et al. (2008) と同じ 1000 km である。この既定では G6 以上で $n_c = 40$、G4 では格子の制限で 35 になる。IsoGSM は各緯度に沿った東西フーリエ波を寄せた。ここでの等方的な射影は、それを SCVT 格子で行う類似の方法である。風の成分は直交座標のベクトルとしてフィルタし、各点の接平面へ射影し直す。そのうえで状態を時定数 $\tau$（`nudging_tau_hours`、既定 1 時間）で緩和する:
+
+$$
+X^{n+1} = X^{n} + \frac{\Delta t}{\tau}\,\mathcal{F}\Delta X \tag{10.30}
+$$
+
+IsoGSM は毎ステップ重み 0.9 で大規模成分を混ぜており、これは $\tau \approx 2\Delta t$ に相当する。気温は乾燥空気密度を一定に保って変えるので、本体の気圧とエクスナー関数は加熱と同じように応答する。$p \propto (\rho_d\theta_m)^{c_p/c_v}$ より:
+
+$$
+\frac{\delta\theta_m}{\theta_m} = \frac{c_v}{c_p}\,\frac{\delta T}{T} \tag{10.31}
+$$
+
+埋め込み CRM にも、親カラムと同じ $\delta\theta_m$ を加え、両者の平均を一致させる。風は本体だけを変える（`add_atmos_cell_wind_increment`）。CRM のカーテンは回転していることがあり、その平均風は毎ステップ本体に従うためである。ナッジングにはランのグレゴリオ暦を使う。G4 で産業革命前のリスタートから始めると、1 日で 500 hPa の気温の ERA5 との RMS 差は 0.5 K になる。
+
 ---
 
 ## 11. 動的氷床モデル・ミランコビッチ軌道進化・汎用惑星プリセット

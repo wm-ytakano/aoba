@@ -233,6 +233,11 @@ class AOBAConfig:
     ghg_scenario: str = "constant_1850"      # Scenario when ghg_mode="scenario" (historical/ssp119/ssp245/ssp585/constant_1850/constant_2020)
     ghg_csv_path: str = ""                   # Optional custom (year, ch4_ppmv, n2o_ppmv, cfc12eq_ppbv, eesc_ppbv) CSV path
     amip_sst_path: str = ""                  # HadISST1 dir, AOBA run/monthly.zarr, or monthly NPZ path when ocean_mode="prescribed_sst" (AGCM)
+    enable_era5_nudging: bool = False        # Relax large-scale winds and temperature toward ERA5 (isotope "reanalysis" runs)
+    nudging_data_dir: str = ""               # Local ARCO-ERA5 1.5-degree mirror written by scripts/fetch_era5_nudging.py
+    nudging_tau_hours: float = 1.0           # Relaxation time scale [h]
+    nudging_scale_km: float = 1000.0         # Only scales longer than this are nudged (spherical-harmonic cutoff)
+    nudging_vars: str = "u,v,t"              # Nudged fields: any of u, v (winds), t (temperature)
     amip_sst_offset_k: float = 0.0           # Uniform open-ocean SST perturbation [K] for AMIP+4K/sensitivity runs when ocean_mode="prescribed_sst"
     ogcm_forcing_path: str = ""              # Atmospheric forcing source (AOBA run/monthly.zarr, custom NPZ, or blank=analytic) when ocean_mode="ogcm_only"
     ogcm_sss_restore_days: float = 30.0      # Surface salinity restoring timescale [days] when ocean_mode="ogcm_only" (<=0 disables restoring)
@@ -374,6 +379,7 @@ class AOBAState:
     wmghg_series: object | None = None
     solar_tsi_series: object | None = None
     prescribed_ocean: object | None = None
+    nudging: object | None = None            # `era5_nudging.NudgingState` when `enable_era5_nudging`
     prescribed_atmos: object | None = None
     q_conv_diag: torch.Tensor | None = None  # Previous-step 1:1 CRM convective heating [Nz, N_cells] [K s^-1]
     last_sfc_diag_sub: SurfaceFluxDiagnostics | None = None  # Zero-copy ref for optional CMIP7 diagnostics
@@ -1796,6 +1802,17 @@ def init_aoba_model(
             sfc,
             decimal_year=model.calendar.decimal_year_at(model.sim_time_sec),
             sst_offset_k=float(getattr(cfg, "amip_sst_offset_k", 0.0)),
+        )
+    if bool(getattr(cfg, "enable_era5_nudging", False)):
+        from aoba.era5_nudging import init_nudging
+
+        model.nudging = init_nudging(
+            mesh, str(cfg.nudging_data_dir), tau_hours=float(cfg.nudging_tau_hours),
+            scale_km=float(cfg.nudging_scale_km), variables=str(cfg.nudging_vars), device=dev,
+        )
+        print(
+            f"[AOBA NUDGING] ERA5 {cfg.nudging_vars} toward {cfg.nudging_data_dir}: tau {cfg.nudging_tau_hours} h, "
+            f"total wavenumber <= {model.nudging.filt.n_max} ({cfg.nudging_scale_km} km)", flush=True,
         )
     if is_ogcm_only:
         from aoba.ocean_atmos_forcing import init_prescribed_atmos_state
@@ -9773,6 +9790,11 @@ def step_aoba_model(
 
     if sync_host_surface:
         _sync_host_surface_from_subgrid(sfc, sfc_sub, nc, n_sub)
+
+    if model.nudging is not None:
+        from aoba.era5_nudging import apply_nudging
+
+        apply_nudging(model, dt, model.sim_time_sec + dt)
 
     model.sim_time_sec += dt
     model.step_count += 1

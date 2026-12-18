@@ -3906,6 +3906,36 @@ The open water evaporates from seawater after Craig & Gordon (1965), (10.20), wi
 
 For comparison with observed precipitation, `monthly.zarr` holds precipitation-weighted means $\overline{\delta} = \sum P\delta / \sum P$ summed over every step (`d18o_precip_pw_permil`, `dd_precip_pw_permil`, `dexcess_precip_pw_permil`; NaN where no precipitation fell) and their weight `precip_iso_mm_day`. Combine months with `precip_iso_mm_day` times the month length as the weight. River and lake water are written as `d18o_river_permil` and `dd_river_permil` (weighted by `river_discharge_m3s`) and `d18o_lake_permil` and `dd_lake_permil`. The older `d18o_precip_permil` is weighted only over the few output samples per day (a plain mean where $P < 0.05\ \mathrm{mm\ day^{-1}}$); use the fields above for comparison with observations.
 
+### 10.8 Large-Scale Nudging toward ERA5 for Isotope Reanalysis (`src/aoba/era5_nudging.py`)
+
+To compare the isotopes with observations day by day, the large-scale circulation can be constrained by a reanalysis, following the IsoGSM historical isotope simulation (Yoshimura et al., 2008). As there, only horizontal wind and temperature are nudged. Humidity, clouds and the isotopes stay prognostic, so the water and isotope budgets of Sec. 10.7 remain those of the host. SST and sea ice are prescribed from the same reanalysis (`ocean_mode = "prescribed_sst"`), and seawater stays at $R = 1$.
+
+The reference is ERA5 (Hersbach et al., 2020) from the public ARCO-ERA5 store: 1.5°, 6-hourly, 13 pressure levels from 50 to 1000 hPa, 1959–2022. `scripts/fetch_era5_nudging.py` mirrors the needed chunks locally and writes daily-mean SST and sea-ice fraction for `amip_sst_path`. At the end of each step, after all physics, the two bracketing analyses of $u$, $v$, $T$ and geopotential $\Phi$ are interpolated bilinearly to the cell centers and linearly in time. Winds are interpolated as 3D Cartesian vectors, so the poles need no special treatment. Each column is then interpolated in height to the model layers $z_k$ using $\Phi/g$ of the pressure levels. Below the lowest level, wind keeps its value and temperature follows a lapse rate of 6.5 K km⁻¹. The difference from the model is weighted by
+
+$$
+\Delta X = w(z)\,\big(X^{\mathrm{ERA5}} - X\big), \qquad w(z) = \operatorname{clamp}\!\Big(\frac{z_{50} - z}{z_{50} - z_{100}},\,0,\,1\Big) \tag{10.28}
+$$
+
+so it acts up to 100 hPa and fades out at 50 hPa ($z_p$ is the height of the $p$ hPa level). Only its large scales are kept. The difference is projected onto orthonormal real spherical harmonics $Y_j$ of total wavenumber $n \le n_c$, with cell areas $A_i$ as quadrature weights:
+
+$$
+\mathcal{F}\Delta X_i = \sum_{j:\,n_j \le n_c} Y_j(\mathbf{r}_i) \sum_{l} \frac{4\pi A_l}{\sum_m A_m}\, Y_j(\mathbf{r}_l)\,\Delta X_l, \qquad n_c = \min\!\Big(\Big\lfloor \frac{2\pi R_E}{L} \Big\rfloor,\ \big\lfloor 0.7\sqrt{N_{\mathrm{cells}}} \big\rfloor\Big) \tag{10.29}
+$$
+
+$L$ is `nudging_scale_km`, 1000 km by default, the scale of Yoshimura et al. (2008). With 1000 km this gives $n_c = 40$ from G6 upward; G4 is limited to 35. IsoGSM nudged zonal Fourier waves along each latitude. The isotropic projection here is its analogue on the SCVT mesh. Wind components are filtered as Cartesian vectors and projected back onto the local tangent plane. The state then relaxes with time scale $\tau$ (`nudging_tau_hours`, 1 h by default):
+
+$$
+X^{n+1} = X^{n} + \frac{\Delta t}{\tau}\,\mathcal{F}\Delta X \tag{10.30}
+$$
+
+IsoGSM blended the large scales with weight 0.9 every step, about $\tau \approx 2\Delta t$. Temperature changes at constant dry density, so the host's pressure and Exner function respond as to heating. With $p \propto (\rho_d\theta_m)^{c_p/c_v}$:
+
+$$
+\frac{\delta\theta_m}{\theta_m} = \frac{c_v}{c_p}\,\frac{\delta T}{T} \tag{10.31}
+$$
+
+The embedded CRM receives the same $\delta\theta_m$ as its host column, so their means stay consistent. Winds are changed on the host only (`add_atmos_cell_wind_increment`), because CRM curtains may be rotated and their mean winds follow the host every step. The nudging uses the Gregorian calendar of the run. Over one day from a pre-industrial restart, it brings the 500 hPa temperature at G4 to within 0.5 K RMS of ERA5.
+
 ---
 
 ## 11. Dynamic Ice-Sheet Model, Milankovitch Orbital Evolution & General Planetary Presets

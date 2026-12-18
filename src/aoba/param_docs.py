@@ -414,6 +414,26 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "ocean_mode='prescribed_sst'（AGCM モード）時に外洋域の海面水温へ一律に加算する摂動量 [K]（既定 0.0 K）。例: +4.0 で CMIP AMIP+4K 温暖化実験、海氷域および融点は自動保護される。",
         "en": "Uniform open-ocean SST perturbation [K] added in ocean_mode='prescribed_sst' (AGCM/AMIP mode; default 0.0 K). Positive values (e.g., +4.0) configure uniform-warming AMIP+4K sensitivity experiments while freezing point/sea-ice bounds remain protected.",
     },
+    "enable_era5_nudging": {
+        "ja": "大規模場の風と気温を ERA5 へ緩和する（同位体「再解析」実験用。IsoGSM, Yoshimura et al., 2008 と同じく水蒸気・雲・同位体は寄せない）。カレンダーは gregorian、ocean_mode='prescribed_sst' と amip_sst_path に ERA5 の日平均 SST・海氷 NPZ を組み合わせて使う。",
+        "en": "Relax large-scale winds and temperature toward ERA5 (isotope 'reanalysis' runs; as in IsoGSM, Yoshimura et al., 2008, humidity, clouds and isotopes are not nudged). Needs calendar_type='gregorian'; combine with ocean_mode='prescribed_sst' and an ERA5 daily SST/sea-ice NPZ as amip_sst_path.",
+    },
+    "nudging_data_dir": {
+        "ja": "scripts/fetch_era5_nudging.py が作る ARCO-ERA5 1.5° のローカルミラーのディレクトリ。",
+        "en": "Directory of the local ARCO-ERA5 1.5-degree mirror written by scripts/fetch_era5_nudging.py.",
+    },
+    "nudging_tau_hours": {
+        "ja": "ナッジングの緩和時定数 [h]（既定 1.0）。IsoGSM の毎ステップ重み 0.9 は時間ステップの約 2 倍の時定数に相当する。",
+        "en": "Nudging relaxation time scale [h] (default 1.0). IsoGSM's per-step weight 0.9 corresponds to about twice its time step.",
+    },
+    "nudging_scale_km": {
+        "ja": "これより長い波長だけを寄せる [km]（既定 1000、Yoshimura et al., 2008）。球面調和関数の全波数 n <= 2πR/L で切り、格子が解像する範囲に制限する。",
+        "en": "Only wavelengths longer than this are nudged [km] (default 1000, Yoshimura et al., 2008): spherical harmonics of total wavenumber n <= 2 pi R / L, limited to what the mesh resolves.",
+    },
+    "nudging_vars": {
+        "ja": "寄せる変数（u, v, t のカンマ区切り。既定 \"u,v,t\"）。",
+        "en": "Nudged fields, comma-separated from u, v, t (default \"u,v,t\").",
+    },
     "ogcm_forcing_path": {
         "ja": "ocean_mode='ogcm_only'（OGCM 海洋単体モード）時に海上大気境界外力（気温・比湿・10m風・下向き短波/長波放射・降水・河川流出・参照SSS）を読み込む AOBA ラン出力ディレクトリ/monthly.zarr または月別 NPZ パス。空欄時は地図不要の解析的季節大気外力を使用。",
         "en": "Surface atmospheric boundary forcing source (AOBA run directory/monthly.zarr or gridded monthly NPZ providing air temperature, specific humidity, 10 m winds, downward SW/LW radiation, precipitation, runoff, and reference SSS) for ocean_mode='ogcm_only'. Blank uses map-free analytic seasonal forcing.",
