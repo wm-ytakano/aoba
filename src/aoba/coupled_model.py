@@ -5099,6 +5099,8 @@ def step_aoba_model(
         sfc_sub.t_ocean_ml = torch.where(is_ocn_sub, _cell_to_sub(sfc.t_ocean_ml, nc, n_sub), sfc_sub.t_ocean_ml)
         sfc_sub.t_ocean_ml_comp = torch.where(is_ocn_sub, torch.zeros_like(sfc_sub.t_ocean_ml_comp), sfc_sub.t_ocean_ml_comp)
         sfc_sub.m_seaice = torch.where(is_ocn_sub, m_sub_new, sfc_sub.m_seaice)
+        if getattr(sfc, "f_ice_prog", None) is not None and getattr(sfc_sub, "f_ice_prog", None) is not None:
+            sfc_sub.f_ice_prog = torch.where(is_ocn_sub, _cell_to_sub(sfc.f_ice_prog, nc, n_sub), sfc_sub.f_ice_prog)
         sfc_sub.t_seaice = torch.where(
             is_ocn_sub & (~keep_sub),
             torch.full_like(sfc_sub.t_seaice, float(C.T_FREEZE_OCEAN)),
