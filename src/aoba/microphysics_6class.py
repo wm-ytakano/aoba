@@ -49,10 +49,10 @@ RHO_GRAUPEL: float = 400.0
 Q_EPS: float = 1.0e-12
 # Scale-aware Boutle et al. (2014) / Morrison & Gettelman (2008) subgrid LWC-variance enhancement
 # for 6-class continuous exponential autoconversion: bridges 50 m LES (1350) -> 2 km CRM (~7930) -> 4 km CRM (~11060).
-KK00_6C_SCALE_EXP: float = 0.54
+KK00_6C_SCALE_EXP: float = 1.46
 # Boutle et al. (2014, QJRMS, Eq. 11) / Morrison & Gettelman (2008) subgrid cloud-rain overlap
-# enhancement for KK00 warm-rain accretion: 1.0 at <=50 m LES -> ~2.00x at 2 km CRM -> ~2.58x at 4 km CRM.
-KK00_6C_ACCR_COEF: float = 0.80
+# enhancement for KK00 warm-rain accretion: 1.0 at <=50 m LES -> ~2.57x at 2 km CRM -> ~3.46x at 4 km CRM.
+KK00_6C_ACCR_COEF: float = 1.12
 KK00_6C_ACCR_EXP: float = 0.65
 
 
@@ -80,9 +80,9 @@ def compute_kk00_accr_enhance_6c(dx_m: float = 4000.0) -> float:
 
 
 def compute_subgrid_rh_halfwidth_6c(dx_m: float = 4000.0) -> float:
-    """Scale-aware Smith (1990) triangular-PDF subgrid RH half-width (0 at <=100 m LES, 0.105 base at >=2 km CRM)."""
+    """Scale-aware Smith (1990) triangular-PDF subgrid RH half-width (0 at <=100 m LES, 0.034 base at >=2 km CRM)."""
     f_gz = min(max((float(dx_m) - 100.0) / 1900.0, 0.0), 1.0)
-    return 0.105 * f_gz
+    return 0.034 * f_gz
 
 
 def _smith_qcond_and_deriv(
@@ -264,6 +264,7 @@ def step_microphysics_six_class_2m(
     inp_bc_sub: torch.Tensor | None = None,
     w_eff: torch.Tensor | None = None,
     dx_m: float = 4000.0,
+    inplace: bool = False,
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
     torch.Tensor, torch.Tensor, torch.Tensor,
@@ -307,6 +308,7 @@ def step_microphysics_six_class_2m(
             kk00_auto_coef=kk00_coef,
             accr_enhance=accr_enhance,
             subgrid_rh_halfwidth=subgrid_drh,
+            inplace=inplace,
         )
 
     nz, nc, ny, nx = rho_d.shape
@@ -364,12 +366,13 @@ def step_microphysics_six_class_2m(
     nc_target = torch.where(qc > 1.0e-7, nc_tgt_raw, torch.zeros_like(qc))
     nc_cur = torch.where(qc > 1.0e-7, torch.clamp((1.0 - a_num_relax) * torch.clamp(n_c, min=0.0) + a_num_relax * nc_target, min=nc_min, max=nc_max), torch.zeros_like(qc))
 
-    t_sub = torch.clamp(C.T_FREEZE - temp, min=0.0, max=40.0)
+    t_sub = torch.clamp(C.T_FREEZE - temp, min=0.0, max=18.5)
     inp_fac = (1.0 - 0.80 * is_ocn) + (_mp.INP_DUST_ENHANCE * torch.clamp(q_dust_sub * 1.0e7, 0.0, 5.0) if q_dust_sub is not None else 0.0)
     if inp_bc_sub is not None:
         inp_fac = inp_fac + torch.clamp(inp_bc_sub, 0.0, 2.0)
     f_hom = torch.sigmoid((235.15 - temp) / 3.0)
-    ni_hom = 2.5e5 * f_hom * w_mod
+    f_w_hom = torch.sigmoid((w_t - 0.65) / 0.20) if w_eff is not None else 0.15
+    ni_hom = 3.0e4 * f_hom * f_w_hom * w_mod
     ni_target = torch.where(
         qi > 1.0e-8,
         torch.clamp((5.0 * torch.exp(0.304 * t_sub) * inp_fac + ni_hom) * inv_rho_safe, min=ni_min, max=ni_max),
@@ -405,7 +408,7 @@ def step_microphysics_six_class_2m(
 
     # 3a. Ice crystal aggregation (q_i -> q_s)
     k_agg = _mp.RATE_ICE_AGGREG * torch.exp(torch.clamp(0.025 * (temp - C.T_FREEZE), min=-3.0, max=0.0))
-    qi_exc = torch.clamp(qi - max(_mp.QI_AGGREG_THRESH, 1.8e-5), min=0.0)
+    qi_exc = torch.clamp(qi - max(_mp.QI_AGGREG_THRESH, 1.0e-6), min=0.0)
     dq_i2s = (-torch.expm1(-torch.clamp(k_agg * dt, max=5.0))) * qi_exc
     ni_cur = torch.where(qi > 1.0e-9, ni_cur * torch.clamp(1.0 - dq_i2s / torch.clamp(qi, min=1.0e-12), 0.0, 1.0), torch.zeros_like(ni_cur))
     qi = qi - dq_i2s

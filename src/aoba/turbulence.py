@@ -138,12 +138,12 @@ def canopy_roughness_raupach(
     hc = torch.clamp(h_canopy, min=0.0)
     lai_pos = torch.clamp(lai, min=1.0e-4)
 
-    x = torch.sqrt(7.5 * lai_pos)
+    x = torch.sqrt(3.75 * lai_pos)
     one_minus_d_over_h = (1.0 - torch.exp(-x)) / x
     d_disp = hc * (1.0 - one_minus_d_over_h)
 
-    ustar_over_uh = torch.clamp(torch.sqrt(0.003 + 0.15 * lai_pos), max=0.30)
-    z0m_veg = hc * one_minus_d_over_h * torch.exp(-C.VON_KARMAN / ustar_over_uh + 0.193)
+    ustar_over_uh = torch.clamp(torch.sqrt(0.003 + 0.075 * lai_pos), max=0.24)
+    z0m_veg = hc * one_minus_d_over_h * torch.exp(-C.VON_KARMAN / ustar_over_uh)
     z0m = torch.maximum(z0m_veg, torch.full_like(hc, z0_soil))
     # Scalar roughness length (Garratt, 1992; De Ridder, 2010): ln(z_0m / z_0h) ≈ 2.0 -> z_0h = z_0m / e^2
     z0h = 0.135335 * z0m
@@ -326,9 +326,9 @@ def compute_surface_transfer(
         z_star_s = torch.clamp(z_star, min=0.05)
         chi = z_safe / z_star_s
         # Harman & Finnigan (2007) / Bonan et al. (2018, GMD 11, Eq. 6): bound lower RSL integral at canopy top
-        chi_0m = torch.minimum(chi, torch.clamp(z0m_s / z_star_s, min=0.25))
-        chi_0h = torch.minimum(chi, torch.clamp(z0h_s / z_star_s, min=0.25))
-        chi_0q = torch.minimum(chi, torch.clamp(z0q_s / z_star_s, min=0.25))
+        chi_0m = torch.minimum(chi, torch.clamp(z0m_s / z_star_s, min=0.40))
+        chi_0h = torch.minimum(chi, torch.clamp(z0h_s / z_star_s, min=0.40))
+        chi_0q = torch.minimum(chi, torch.clamp(z0q_s / z_star_s, min=0.40))
     else:
         active_rsl = None
 
@@ -419,6 +419,7 @@ def step_mynn_level25(
     dt: float,
     return_hydrometeors: bool = False,
     do_sat_adj: bool = True,
+    return_km_kh: bool = True,
 ):
     """Advance vertical PBL mixing and prognostic doubled TKE `qke = q^2 = 2e` via MYNN Level 2.5.
 
@@ -447,6 +448,7 @@ def step_mynn_level25(
             shf_sfc=shf_sfc, evap_sfc=evap_sfc,
             dt=dt, mynn_consts=_MYNN_METAL_CONSTS,
             do_sat_adj=do_sat_adj,
+            return_km_kh=return_km_kh,
         )
         return res if return_hydrometeors else res[:7]
     q2 = torch.clamp(qke, min=2.0 * TKE_MIN)

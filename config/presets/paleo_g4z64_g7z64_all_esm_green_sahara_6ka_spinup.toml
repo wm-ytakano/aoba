@@ -13,13 +13,15 @@ dz_min = 60.0
 z_sponge_base = 64000.0
 tau_sponge_min = 900.0
 terrain_scale_exp = 1.5
-crm_nx = 32
-crm_ny = 1
-crm_dx = 2000.0
+crm_nx = 24
+crm_ny = 24
+crm_dx = 1250.0
 dt_host = 720.0
 n_host_dyn_substeps = 1
-n_crm_dyn_substeps = 12
+n_crm_dyn_substeps = 16
 rad_stride = 5
+enable_fp16_fast_dynamics = true
+chem_fct_stride = 2
 crm_col_chunk = 0
 rad_col_chunk = 32768
 
@@ -57,8 +59,10 @@ diurnal_cycle = true
 use_earth2014 = true
 earth2014_dir = "data/boundary/earth2014_5min"
 earth2014_stride = 2
+use_soil_texture = true
+soil_texture_dir = "data/boundary/soil_texture"
 enable_superparam = true
-crm_sfc_tiles = 8
+crm_sfc_tiles = 4
 enable_2d_crm_cmt = false
 enable_conv_cmt = true
 cmt_pg_factor = 0.4
@@ -66,7 +70,7 @@ crm_orientation_mode = "shear"
 enable_crm_self_distill = true
 enable_rad_self_distill = true
 enable_distill_shadow_diag = true
-crm_distill_stride = 16
+crm_distill_stride = 321
 crm_distill_warmup_steps = 12
 crm_distill_dwell_steps = 60
 crm_distill_hidden_dim = 256
@@ -83,7 +87,7 @@ ogcm_sss_restore_days = 30.0
 ocean_glevel = 7
 ocean_device = "same"
 ocean_nz = 64
-ocean_stride = 4
+ocean_stride = 6
 ocean_bgc_stride = 2
 enable_seaice_drift = true
 enable_ocean_bgc = true
@@ -154,7 +158,7 @@ milankovitch_start_kyr = 0.0
 milankovitch_accel_factor = 1.0
 re_liq_um = 10.8
 re_ice_um = 60.0
-cloud_sw_inhomog = 0.79
+cloud_sw_inhomog = 0.78
 microphysics_scheme = "six_class_2m"
 cmip_experiment_id = "piControl"
 cmip_variant_label = "r1i1p1f1"
@@ -168,6 +172,19 @@ icesheet_ema_years = 5.0
 icesheet_accel_factor = 100.0
 icesheet_accel_spinup_years = 0.0
 icesheet_isostasy_tau_yr = 1000.0
+
+# --- Endogenous Socioeconomics & Myopic Local-LLM Governance (HESM) ---
+[socioecon]
+enable_socioecon = false
+socioecon_n_nations = 12
+socioecon_init_mode = "historical_1850"
+governance_mode = "heuristic"
+domestic_period_yr = 1
+cop_period_yr = 4
+power_weights = [0.5, 0.35, 0.15]
+socioecon_recluster_period_yr = 0
+gemma_model_path = ""
+gemma_seed = 42
 
 # --- Output Files, Time Intervals (Mean vs Instantaneous) & Restart ---
 [output]
@@ -259,7 +276,7 @@ e_ri = 1.0
 e_si = 0.1
 e_gi = 0.1
 qc_autoconv_thresh = 0.001
-qi_aggreg_thresh = 1.4e-05
+qi_aggreg_thresh = 8.0e-06
 rate_autoconv = 0.001
 rate_ice_aggreg = 0.003
 vt_cloud_ice = 1.15
@@ -312,9 +329,9 @@ alb_snow_vis_old = 0.74
 alb_snow_nir_old = 0.48
 emissivity_land = 0.98
 emissivity_ocean = 0.985
-mc_seaice_crit = 460.0
-alb_seaice_vis = 0.71
-alb_seaice_nir = 0.34
+mc_seaice_crit = 760.0
+alb_seaice_vis = 0.78
+alb_seaice_nir = 0.43
 
 # --- Two-Leaf Non-Rectangular-Hyperbola EEO Biosphere Parameters ---
 [biosphere]
@@ -352,12 +369,12 @@ k_beer_lai = 0.5
 sigma_zhou = 1.0
 alpha_ema_acclim = 0.067
 evg_cost_ratio_base = 1.31
-evg_cost_ratio_cold = 0.18
-evg_cold_eff_penalty = 0.11
+evg_cost_ratio_cold = 0.1
+evg_cold_eff_penalty = 0.06
 leaf_aging_b_yr = 15.0
 decid_flush_days = 27.0
 evg_offseason_resp25 = 13.8
-evg_frost_crit_k = 234.15
+evg_frost_crit_k = 228.15
 evg_frost_cost = 8.5
 
 # --- Codron (2012) 1.5-Layer Wind-Driven Voronoi Ekman Ocean Parameters ---
@@ -372,7 +389,7 @@ enable_shallow_water_ocn = true
 kappa_gm = 550.0
 kappa_redi_horiz = 900.0
 enable_full_redi = true
-kpp_ri_crit = 0.36
+kpp_ri_crit = 0.5
 kpp_cs_nonlocal = 6.33
 shear_nu_0 = 0.005
 tidal_e0_wm2 = 0.0028
@@ -427,7 +444,7 @@ dust_k_abs_lw2 = 150.0
 
 # --- Interactive Natural Sea-Salt, DMS-SO4, BC/OC & BVOC-SOA Parameters ---
 [aerosols]
-seasalt_c0 = 5e-13
+seasalt_c0 = 1.9e-13
 dms_to_so4_yield = 0.75
 mee_ss_550 = 1350.0
 mee_so4_550 = 3800.0
@@ -451,9 +468,9 @@ fire_max_rate_yr = 0.45
 
 # --- 3D Ocean FlexPFT Plankton Ecosystem & Carbonate BGC Parameters ---
 [ocean_bgc]
-flexpft_mu_max_d = 2.15
-det_remin_d = 0.105
-det_w_sink_m_d = 22.0
+flexpft_mu_max_d = 3.55
+det_remin_d = 0.125
+det_w_sink_m_d = 12.0
 rain_ratio_caco3 = 0.07
 o2_suboxic_mmol = 20.0
 n2fix_max_mmol_m3_d = 0.038
@@ -508,3 +525,5 @@ diff_ratio_hdo = 1.0251
 # --- Online Spectral-Spatial Self-Distillation (OSSP) CRM/Radiation Emulation Parameters ---
 [ossp]
 crm_distill_closure_version = 24
+enable_async_teacher_crm = true
+async_teacher_stride = 2

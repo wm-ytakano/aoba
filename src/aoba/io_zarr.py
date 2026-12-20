@@ -327,6 +327,58 @@ def export_aoba_snapshot_xarray(
         if model.icesheet is not None:
             data_vars["h_ice"] = (("time", "n_cell"), _c1(model.icesheet.h_ice), {"units": "m"})
             data_vars["z_topo_dyn"] = (("time", "n_cell"), _c1(mesh.z_topo), {"units": "m"})
+        if getattr(model, "socioecon", None) is not None:
+            se = model.socioecon
+            nid_np = se.nation_id.detach().cpu().numpy()
+            w_cell_np = np.where(
+                nid_np >= 0,
+                se.bargaining_power_w[np.clip(nid_np, 0, max(se.n_nations - 1, 0))] if se.n_nations > 0 else 0.0,
+                0.0,
+            ).astype(np.float32)
+            data_vars["nation_id"] = (("time", "n_cell"), nid_np.astype(np.int32)[None, :], {"long_name": "Contiguous HESM nation ID (-1 non-land)"})
+            data_vars["population"] = (("time", "n_cell"), _c1(se.population), {"units": "persons"})
+            data_vars["gdp"] = (("time", "n_cell"), _c1(se.gdp_cell), {"units": "TUSD_2015 yr-1"})
+            data_vars["bargaining_power_w"] = (("time", "n_cell"), w_cell_np[None, :], {"units": "1", "long_name": "National bargaining power W_b mapped to cells"})
+            data_vars["tfp_climate_level_mult"] = (("time", "n_cell"), _c1(se.tfp_climate_mult), {"units": "1", "long_name": "Contemporary TFP climate level multiplier Omega_i"})
+            data_vars["capital_disaster_depr"] = (("time", "n_cell"), _c1(se.capital_disaster_depr), {"units": "yr-1", "long_name": "Direct flood/surge disaster capital depreciation rate"})
+            if getattr(se, "f_solar_pv_cell", None) is not None:
+                data_vars["f_solar_pv"] = (("time", "n_cell"), _c1(se.f_solar_pv_cell), {"units": "1", "long_name": "Utility-scale solar PV ground-cover fraction"})
+            if se.n_nations > 0:
+                lev = se.levers
+                data_vars["nation_bargaining_power_w"] = (("time", "n_nation"), np.asarray(se.bargaining_power_w, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_carbon_tax_usd_tco2"] = (("time", "n_nation"), np.asarray(lev.carbon_tax_usd_tco2, dtype=np.float32)[None, :], {"units": "USD (tCO2)-1"})
+                data_vars["nation_desulfurization_rate"] = (("time", "n_nation"), np.asarray(lev.desulfurization_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_clean_subsidy_rate"] = (("time", "n_nation"), np.asarray(lev.clean_subsidy_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_fossil_subsidy_rate"] = (("time", "n_nation"), np.asarray(lev.fossil_subsidy_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_adaptation_invest_rate"] = (("time", "n_nation"), np.asarray(lev.adaptation_invest_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_ndc_target_frac"] = (("time", "n_nation"), np.asarray(lev.ndc_target_frac, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_join_cbam"] = (("time", "n_nation"), np.asarray(lev.join_cbam, dtype=np.int8)[None, :], {"units": "1"})
+                data_vars["nation_sai_so2_tg_yr"] = (("time", "n_nation"), np.asarray(lev.sai_so2_tg_yr, dtype=np.float32)[None, :], {"units": "Tg SO2 yr-1"})
+                data_vars["nation_sai_moratorium_vote"] = (("time", "n_nation"), np.asarray(lev.sai_moratorium_vote, dtype=np.int8)[None, :], {"units": "1"})
+                data_vars["nation_voter_approval"] = (("time", "n_nation"), np.asarray(se.voter_approval, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_oilgas_reserve_pgc"] = (("time", "n_nation"), np.asarray(se.nation_oilgas_reserve_pgc, dtype=np.float32)[None, :], {"units": "Pg C"})
+                data_vars["nation_coal_reserve_pgc"] = (("time", "n_nation"), np.asarray(se.nation_coal_reserve_pgc, dtype=np.float32)[None, :], {"units": "Pg C"})
+                data_vars["nation_fuel_trade_balance_tusd"] = (("time", "n_nation"), np.asarray(se.nation_fuel_trade_balance_tusd, dtype=np.float32)[None, :], {"units": "TUSD_2015 yr-1"})
+                data_vars["nation_public_health_index"] = (("time", "n_nation"), np.asarray(se.nation_public_health_index, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_water_security_index"] = (("time", "n_nation"), np.asarray(se.nation_water_security_index, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_poverty_rate_pct"] = (("time", "n_nation"), np.asarray(se.nation_poverty_rate_pct, dtype=np.float32)[None, :], {"units": "%"})
+                data_vars["nation_old_age_dependency"] = (("time", "n_nation"), np.asarray(se.nation_old_age_dep, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_debt_to_gdp"] = (("time", "n_nation"), np.asarray(se.nation_debt_to_gdp, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_unemployment_rate"] = (("time", "n_nation"), np.asarray(se.nation_unemployment_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_income_tax_rate"] = (("time", "n_nation"), np.asarray(lev.income_tax_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_import_tariff_rate"] = (("time", "n_nation"), np.asarray(lev.import_tariff_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_social_transfer_rate"] = (("time", "n_nation"), np.asarray(lev.social_transfer_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_biofuel_cropland_share"] = (("time", "n_nation"), np.asarray(lev.biofuel_cropland_share, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_biofuel_ej_yr"] = (("time", "n_nation"), np.asarray(se.nation_biofuel_ej_yr, dtype=np.float32)[None, :], {"units": "EJ yr-1"})
+                data_vars["nation_align_with_id"] = (("time", "n_nation"), np.asarray(lev.align_with_nation_id, dtype=np.int16)[None, :], {"units": "1"})
+                data_vars["nation_policy_alignment_strength"] = (("time", "n_nation"), np.asarray(lev.policy_alignment_strength, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_bloc_leader_id"] = (("time", "n_nation"), np.asarray(se.nation_bloc_leader_id, dtype=np.int16)[None, :], {"units": "1"})
+                data_vars["nation_market_integration"] = (("time", "n_nation"), np.asarray(se.nation_market_integration, dtype=np.float32)[None, :], {"units": "1"})
+                ct_arr = getattr(se, "cabinet_traits", None)
+                if isinstance(ct_arr, np.ndarray) and ct_arr.shape == (se.n_nations, 3):
+                    data_vars["nation_trait_horizon"] = (("time", "n_nation"), np.asarray(ct_arr[:, 0], dtype=np.float32)[None, :], {"units": "1"})
+                    data_vars["nation_trait_openness"] = (("time", "n_nation"), np.asarray(ct_arr[:, 1], dtype=np.float32)[None, :], {"units": "1"})
+                    data_vars["nation_trait_redistribution"] = (("time", "n_nation"), np.asarray(ct_arr[:, 2], dtype=np.float32)[None, :], {"units": "1"})
         if model.ogcm is not None:
             og = model.ogcm
             ocn_dim = "n_cell_ocn" if model.ocn_mesh is not None else "n_cell"
@@ -392,6 +444,8 @@ def export_aoba_snapshot_xarray(
     if include_subgrid_2d:
         coords["crm_y"] = ("crm_y", np.arange(ny, dtype=np.float32) * model.crm.dy, {"units": "m"})
         coords["crm_x"] = ("crm_x", np.arange(nx, dtype=np.float32) * model.crm.dx, {"units": "m"})
+    if getattr(model, "socioecon", None) is not None and model.socioecon.n_nations > 0:
+        coords["n_nation"] = ("n_nation", np.arange(model.socioecon.n_nations, dtype=np.int32), {"long_name": "Contiguous HESM nation index"})
 
     attrs = build_output_provenance_attrs(model.cfg, device=model.atmos.rho_d.device)
     attrs.update({
@@ -400,6 +454,23 @@ def export_aoba_snapshot_xarray(
         "glevel": model.cfg.glevel,
         "co2_ppmv": float(model.current_co2_ppmv()),
     })
+    if getattr(model, "socioecon", None) is not None:
+        gmeta = getattr(model.socioecon, "governance_meta", {}) or {}
+        attrs.update({
+            "hesm_enabled": 1,
+            "hesm_init_mode": str(model.socioecon.init_mode),
+            "hesm_n_nations": int(model.socioecon.n_nations),
+            "hesm_governance_mode": str(getattr(model.cfg, "governance_mode", "heuristic")),
+            "hesm_governance_backend": str(gmeta.get("backend_used", gmeta.get("backend", "heuristic"))),
+            "hesm_gemma_model_path": str(getattr(model.cfg, "gemma_model_path", "")),
+            "hesm_gemma_seed": int(getattr(model.cfg, "gemma_seed", 42)),
+            "hesm_cop_max_rounds": int(getattr(model.cfg, "cop_max_rounds", 4)),
+            "hesm_dominant_bloc_leader_id": int(getattr(model.socioecon, "dominant_bloc_leader_id", 0)),
+            "hesm_dominant_bloc_power_share": float(getattr(model.socioecon, "dominant_bloc_power_share", 1.0)),
+            "hesm_mean_market_integration": float(getattr(model.socioecon, "mean_market_integration", 0.0)),
+            "hesm_global_trust": float(getattr(model.socioecon, "global_trust", 0.45)),
+            "hesm_fallback_count": int(gmeta.get("fallback_count", 0)),
+        })
     ds = xr.Dataset(
         data_vars=data_vars,
         coords=coords,
@@ -445,6 +516,9 @@ def export_scvt_mesh_xarray(model: "AOBAState") -> xr.Dataset:
     }
     if mesh.z_bed is not None:
         data_vars["z_bed"] = (("n_cell",), mesh.z_bed.detach().cpu().numpy(), {"units": "m"})
+    if getattr(model.sfc, "soil_sand", None) is not None and getattr(model.sfc, "soil_clay", None) is not None:
+        data_vars["soil_sand_frac"] = (("n_cell",), model.sfc.soil_sand[0].detach().cpu().numpy(), {"units": "1", "long_name": "Topsoil mineral sand mass fraction"})
+        data_vars["soil_clay_frac"] = (("n_cell",), model.sfc.soil_clay[0].detach().cpu().numpy(), {"units": "1", "long_name": "Topsoil mineral clay mass fraction"})
     if model.ogcm is not None:
         og = model.ogcm
         ocn_dim = "n_cell_ocn" if model.ocn_mesh is not None else "n_cell"
@@ -462,6 +536,7 @@ def export_scvt_mesh_xarray(model: "AOBAState") -> xr.Dataset:
     scvt_attrs.update({
         "Conventions": "CF-1.11 UGRID-1.0",
         "glevel": model.cfg.glevel,
+        "use_soil_texture": bool(getattr(model.cfg, "use_soil_texture", True) and getattr(model.sfc, "soil_sand", None) is not None),
     })
     return xr.Dataset(
         data_vars=data_vars,

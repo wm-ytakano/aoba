@@ -50,7 +50,7 @@ import torch.nn.functional as F
 from aoba import constants as C
 from aoba import microphysics as _mp
 from aoba.kernels import solve_tridiagonal_batched
-from aoba.runtime import global_sum
+from aoba.runtime import can_use_cuda_graph, get_obj_cuda_graph_uid, global_sum, run_cuda_graph_cached, step_optimizer_zero_sync
 from aoba.lightning import (
     LNOX_KG_N_PER_FLASH,
     LNOX_LOCAL_DEP_FRAC,
@@ -69,7 +69,7 @@ Q_CHARGE_PER_FLASH_C: float = 22.0      # Typical bipolar charge neutralized per
 DQ_MAX_TAKAHASHI_C: float = 2.8e-13     # Peak charge separated per rebounding graupel-ice collision (280 fC; Takahashi, 1978; Mansell et al., 2005) [C]
 RAR_HALF_G_M2S: float = 1.6             # Saunders & Peck (1998) rime accretion rate (LWC * v_tg) half-saturation scale [g m^-2 s^-1]
 W_CHARGE_HALF_REF_MS: float = 4.2       # Reference convective updraft half-saturation scale at 2 km spacing (Deierling & Petersen, 2008) [m s^-1]
-NC_CHARGE_HALF_M3: float = 2.0e8        # STP-normalized cloud-droplet concentration charging half-saturation scale (200 cm^-3) [m^-3]
+NC_CHARGE_HALF_M3: float = 1.70e8       # STP-normalized cloud-droplet concentration charging half-saturation scale (170 cm^-3) [m^-3]
 REBOUND_FRAC_GI: float = 0.90           # Non-sticking rebound fraction for graupel-ice/snow collisions [-]
 TAU_ION_RELAX_S: float = 600.0          # Fair-weather atmospheric ionic conductivity relaxation timescale (Chiu, 1978) [s]
 Z_CG_CHANNEL_MAX_M: float = 6500.0      # Maximum AGL height of lower breakdown core to connect to ground (CG) [m]
@@ -396,10 +396,12 @@ def step_explicit_bulk_lightning_and_lnox(
     # Resolution-aware subgrid convective core peaking (DX_CORE_REF = 500 m; Fierro 2013; Sato 2019):
     # horizontal grid spacing dx > 500 m dilutes peak convective core LWC, bilinear <n_g n_i> riming
     # co-location (c_clump = dx_eff / 500 m, exact analog of subgrid KK00 variance), and resolved |E|.
+    is_3d = ny > 1 and nx > 1
     dx_eff = max(math.sqrt(dx_m * dy_m), 500.0)
-    e_crit_sl_eff = E_CRIT_SEA_LEVEL * ((500.0 / dx_eff) ** 0.35)
-    lwc_scale = math.sqrt(dx_eff / 500.0)
-    c_clump = dx_eff / 500.0
+    geom_3d_fac = 0.58 if is_3d else 1.0
+    e_crit_sl_eff = E_CRIT_SEA_LEVEL * ((500.0 / dx_eff) ** 0.35) * geom_3d_fac
+    lwc_scale = math.sqrt(dx_eff / 500.0) * (1.45 if is_3d else 1.0)
+    c_clump = (dx_eff / 500.0) * (2.40 if is_3d else 1.0)
 
     # Fast fused Metal/CUDA 3-kernel path (MPS & CUDA, float32, 2 <= nz <= 64, zero mid-step sync)
     if (
@@ -551,14 +553,15 @@ def step_explicit_bulk_lightning_and_lnox(
     #    Strict zero-sum transfer: d(rho_q_g) + d(rho_q_i) + d(rho_q_s) == 0 identically!
     rar = lwc_g_m3 * vt_g
     rar_gate = (rar * rar) / (rar * rar + RAR_HALF_G_M2S * RAR_HALF_G_M2S)
-    w_half = min(max(W_CHARGE_HALF_REF_MS * ((2000.0 / dx_eff) ** 0.35), 0.7), 6.5)
+    w_half_3d = 0.42 if is_3d else 1.0
+    w_half = min(max(W_CHARGE_HALF_REF_MS * ((2000.0 / dx_eff) ** 0.35) * w_half_3d, 0.7), 6.5)
     w_up = torch.clamp(0.5 * (w_stag[:-1] + w_stag[1:]), min=0.0)
     w_gate = (w_up * w_up) / (w_up * w_up + w_half * w_half)
     if n_c_prog is not None:
         nc_stp = torch.clamp(RHO_AIR_REF * n_c_prog, min=0.0)
         x_nc = nc_stp / NC_CHARGE_HALF_M3
         x_nc3 = x_nc * x_nc * x_nc
-        f_drop = torch.clamp(0.025 + (2.475 * x_nc3) / (1.0 + x_nc3), 0.0, 2.50)
+        f_drop = torch.clamp(0.012 + (3.238 * x_nc3) / (1.0 + x_nc3), 0.0, 3.25)
     else:
         f_drop = 1.0
     dq_coll = takahashi_charge_per_collision(temp, lwc_g_m3) * rar_gate * w_gate * f_drop  # [C per collision]
@@ -783,6 +786,8 @@ class LightningSelfDistillState:
     all_size: int = 0
     act_ptr: int = 0
     act_size: int = 0
+    act_ptr_gpu: torch.Tensor | None = None
+    act_size_gpu: torch.Tensor | None = None
     # Teacher slot tracking for clean neutral charge reset on cell rotation
     slot_cell_ids: torch.Tensor | None = None    # [n_t] int64
     slot_dwell_age: torch.Tensor | None = None   # [n_t] int32
@@ -849,6 +854,8 @@ def init_lightning_self_distill_state(
         act_fcg=torch.zeros((cap_act,), device=dev, dtype=torch.float32),
         act_valid=torch.zeros((cap_act,), device=dev, dtype=torch.float32),
         act_ccd=torch.zeros((cap_act,), device=dev, dtype=torch.float32),
+        act_ptr_gpu=torch.zeros((), device=dev, dtype=torch.int64),
+        act_size_gpu=torch.zeros((), device=dev, dtype=torch.int64),
         ema_tea_fl_gpu=torch.zeros((), device=dev, dtype=torch.float32),
         ema_stu_fl_gpu=torch.zeros((), device=dev, dtype=torch.float32),
         ema_loss_gpu=torch.zeros((), device=dev, dtype=torch.float32),
@@ -995,6 +1002,289 @@ def _ring_push(buf: torch.Tensor, ptr: int, size: int, vals: torch.Tensor) -> tu
     return new_ptr, min(size + n, cap)
 
 
+def _ring_push_masked_active(
+    distill_state: LightningSelfDistillState,
+    top_x: torch.Tensor,
+    top_y: torch.Tensor,
+    top_fcg: torch.Tensor,
+    top_valid: torch.Tensor,
+    top_ccd: torch.Tensor,
+) -> None:
+    """Append only valid (`top_valid > 0.5`) active storms into `act_*` without CPU-GPU sync."""
+    cap = int(distill_state.act_x.shape[0])
+    k_top = int(top_x.shape[0])
+    if k_top <= 0 or cap <= 0:
+        return
+    dev = top_x.device
+    if distill_state.act_ptr_gpu is None:
+        distill_state.act_ptr_gpu = torch.tensor(int(distill_state.act_ptr) % cap, device=dev, dtype=torch.int64)
+    if distill_state.act_size_gpu is None:
+        distill_state.act_size_gpu = torch.tensor(
+            min(max(int(distill_state.act_size), 0), cap), device=dev, dtype=torch.int64
+        )
+    v_f = (top_valid > 0.5).to(torch.float32)
+    _, perm = torch.sort(v_f, dim=0, descending=True)
+    if k_top > cap:
+        perm = perm[:cap]
+        k_top = cap
+    v_s = v_f.index_select(0, perm)
+    m_1d = v_s > 0.5
+    m_2d = m_1d.unsqueeze(-1)
+    dst_idx = (distill_state.act_ptr_gpu + torch.arange(k_top, device=dev, dtype=torch.int64)) % cap
+    distill_state.act_x.index_copy_(
+        0, dst_idx, torch.where(m_2d, top_x.index_select(0, perm), distill_state.act_x.index_select(0, dst_idx))
+    )
+    distill_state.act_y.index_copy_(
+        0, dst_idx, torch.where(m_1d, top_y.index_select(0, perm), distill_state.act_y.index_select(0, dst_idx))
+    )
+    distill_state.act_fcg.index_copy_(
+        0, dst_idx, torch.where(m_1d, top_fcg.index_select(0, perm), distill_state.act_fcg.index_select(0, dst_idx))
+    )
+    distill_state.act_valid.index_copy_(
+        0, dst_idx, torch.where(m_1d, v_s, distill_state.act_valid.index_select(0, dst_idx))
+    )
+    if distill_state.act_ccd is not None:
+        distill_state.act_ccd.index_copy_(
+            0, dst_idx, torch.where(m_1d, top_ccd.index_select(0, perm), distill_state.act_ccd.index_select(0, dst_idx))
+        )
+    n_add = v_s.sum().to(torch.int64)
+    distill_state.act_ptr_gpu.copy_((distill_state.act_ptr_gpu + n_add) % cap)
+    distill_state.act_size_gpu.copy_(torch.clamp(distill_state.act_size_gpu + n_add, max=cap))
+
+
+def _sample_active_lightning_indices(
+    distill_state: LightningSelfDistillState,
+    b_act: int,
+    dev: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample `[b_act]` uniform indices from valid active storms without CPU-GPU sync."""
+    cap = max(int(distill_state.act_x.shape[0]), 1)
+    if distill_state.act_size_gpu is None:
+        distill_state.act_size_gpu = torch.tensor(
+            min(max(int(distill_state.act_size), 0), cap), device=dev, dtype=torch.int64
+        )
+    n_act = distill_state.act_size_gpu
+    n_eff = torch.clamp(n_act, min=1).to(torch.float32)
+    idx_p = torch.clamp((torch.rand((b_act,), device=dev, dtype=torch.float32) * n_eff).to(torch.int64), 0, cap - 1)
+    ready_p = (n_act >= 4).to(torch.float32)
+    wp_p = distill_state.act_valid.index_select(0, idx_p) * ready_p
+    return idx_p, wp_p
+
+
+def _has_seen_storm(distill_state: LightningSelfDistillState, dtype: torch.dtype) -> torch.Tensor:
+    """True once active storm buffer holds >= 3 storms or warm teacher EMA is non-zero."""
+    seen = distill_state.act_valid.sum() >= 3.0
+    if distill_state.ema_tea_fl_gpu is not None:
+        seen = seen | (distill_state.ema_tea_fl_gpu > 1.0e-14)
+    return seen.to(dtype)
+
+
+def sync_ossp_lightning_slots(
+    *,
+    lightning_scheme: str,
+    explicit_state: ExplicitLightningState | None,
+    distill_state: LightningSelfDistillState,
+    teacher_crm: object,
+    t_idx: torch.Tensor,
+    nc: int,
+    nz: int,
+    any_slot_rotated: bool = True,
+) -> ExplicitLightningState | None:
+    """Update OSSP lightning cell-to-slot dwell counters & permute 5D charge state on rotation."""
+    dev = t_idx.device
+    dtype = teacher_crm.rho_d.dtype
+    n_t = int(t_idx.numel())
+    _, _, ny_full, nx_full = teacher_crm.rho_d.shape
+
+    prev_ids = distill_state.slot_cell_ids
+    _unrotated_fast = (
+        not bool(any_slot_rotated)
+        and prev_ids is not None
+        and int(prev_ids.numel()) == n_t
+        and distill_state.slot_dwell_age is not None
+    )
+    if _unrotated_fast:
+        assert distill_state.slot_dwell_age is not None
+        distill_state.slot_dwell_age.add_(1)
+        kept = torch.ones((n_t,), device=dev, dtype=torch.bool)
+        src_slot = torch.empty((0,), device=dev, dtype=torch.int64)
+    elif prev_ids is None or int(prev_ids.numel()) != n_t or distill_state.slot_dwell_age is None:
+        distill_state.slot_cell_ids = t_idx.detach().clone()
+        distill_state.slot_dwell_age = torch.ones((n_t,), device=dev, dtype=torch.int32)
+        kept = torch.zeros((n_t,), device=dev, dtype=torch.bool)
+        src_slot = torch.arange(n_t, device=dev, dtype=torch.int64)
+    else:
+        cell_to_slot = torch.full((nc,), -1, device=dev, dtype=torch.int64)
+        valid_prev = prev_ids >= 0
+        slot_ar = torch.where(
+            valid_prev,
+            torch.arange(n_t, device=dev, dtype=torch.int64),
+            torch.full((n_t,), -1, device=dev, dtype=torch.int64),
+        )
+        cell_to_slot.scatter_(0, torch.clamp(prev_ids, min=0, max=max(nc - 1, 0)), slot_ar)
+        mapped_slot = cell_to_slot[torch.clamp(t_idx, min=0, max=max(nc - 1, 0))]
+        kept = (mapped_slot >= 0) & (t_idx >= 0) & (t_idx < nc)
+        src_slot = torch.clamp(mapped_slot, min=0)
+        prev_age = distill_state.slot_dwell_age[src_slot]
+        distill_state.slot_cell_ids = t_idx.detach().clone()
+        distill_state.slot_dwell_age = torch.where(
+            kept,
+            prev_age + 1,
+            torch.ones_like(distill_state.slot_dwell_age),
+        )
+
+    if distill_state.ema_loss_gpu is None or distill_state.ema_loss_valid_gpu is None:
+        distill_state.ema_loss_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+        distill_state.ema_loss_valid_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+    if distill_state.ema_val_corr_gpu is None or distill_state.ema_val_corr_valid_gpu is None:
+        distill_state.ema_val_corr_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+        distill_state.ema_val_corr_valid_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+    if distill_state.ema_tea_fl_gpu is None or distill_state.ema_stu_fl_gpu is None:
+        distill_state.ema_tea_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+        distill_state.ema_stu_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+
+    if str(lightning_scheme).strip().lower() == "explicit_bulk":
+        if explicit_state is None or tuple(explicit_state.q_chg.shape) != (5, nz, n_t, ny_full, nx_full):
+            explicit_state = init_explicit_lightning_state(
+                nz=nz, n_cells=n_t, ny=ny_full, nx=nx_full, device=dev, dtype=dtype,
+            )
+        elif not _unrotated_fast:
+            keep_mask = kept.to(dtype).view(1, 1, n_t, 1, 1)
+            explicit_state.q_chg = explicit_state.q_chg.index_select(2, src_slot) * keep_mask
+    return explicit_state
+
+
+def run_ossp_teacher_3d_lightning_only(
+    *,
+    lightning_scheme: str,
+    explicit_state: ExplicitLightningState | None,
+    teacher_crm: object,
+    t_idx: torch.Tensor,
+    z_c_host: torch.Tensor,
+    dz_c_host: torch.Tensor,
+    area_cell: torch.Tensor,
+    dx_crm: float,
+    dt: float,
+) -> tuple[LightningDiagnostics, ExplicitLightningState | None]:
+    """Execute 3D CRM lightning strictly on `teacher_crm` without touching Hurdle MLP or ring buffers."""
+    from aoba.lightning import LightningDiagnostics, compute_crm_lightning_and_lnox
+
+    dev = z_c_host.device
+    dtype = z_c_host.dtype
+    nz, n_t, ny_full, nx_full = teacher_crm.rho_d.shape
+    use_explicit = str(lightning_scheme).strip().lower() == "explicit_bulk"
+    _is_dist = (
+        hasattr(torch, "distributed")
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    )
+    if can_use_cuda_graph(dev) and (not _is_dist) and ((not use_explicit) or (explicit_state is not None)):
+        _opt_attrs = ("u", "v", "q_r", "q_s", "q_g", "n_c", "n_i", "n_s", "n_g")
+        _opt_flags = tuple(getattr(teacher_crm, a, None) is not None for a in _opt_attrs)
+        _opt_vals = [getattr(teacher_crm, a) for a, has_a in zip(_opt_attrs, _opt_flags) if has_a]
+        _in_t: list[torch.Tensor] = [
+            z_c_host, dz_c_host, area_cell, t_idx,
+            teacher_crm.rho_d, teacher_crm.theta_m, teacher_crm.q_v,
+            teacher_crm.q_c, teacher_crm.q_i, teacher_crm.q_p, teacher_crm.w,
+        ]
+        if use_explicit:
+            assert explicit_state is not None
+            _in_t.append(explicit_state.q_chg)
+        _in_t.extend(_opt_vals)
+
+        def _tea_3d_lt_body(inp: list[torch.Tensor]) -> list[torch.Tensor]:
+            (zc_h_i, dzc_h_i, area_i, ti_i, cr_rho_i, cr_thm_i, cr_qv_i, cr_qc_i, cr_qi_i, cr_qp_i, cr_w_i) = inp[:11]
+            idx_c = 11
+            q_chg_i = inp[idx_c] if use_explicit else None
+            if use_explicit:
+                idx_c += 1
+            opt_map_i: dict[str, torch.Tensor | None] = {}
+            for a, has_a in zip(_opt_attrs, _opt_flags):
+                if has_a:
+                    opt_map_i[a] = inp[idx_c]
+                    idx_c += 1
+                else:
+                    opt_map_i[a] = None
+            zc_t_i = zc_h_i.index_select(1, ti_i)
+            dzc_t_i = dzc_h_i.index_select(1, ti_i)
+            area_t_i = area_i.index_select(0, ti_i)
+            st_res: list[torch.Tensor] = []
+            if use_explicit:
+                assert q_chg_i is not None
+                st_tmp = ExplicitLightningState(
+                    q_chg=q_chg_i.clone(),
+                    phi_e=torch.empty(0, device=dev, dtype=dtype),
+                    e_mag=torch.empty(0, device=dev, dtype=dtype),
+                    e_z=torch.empty(0, device=dev, dtype=dtype),
+                )
+                diag_i = step_explicit_bulk_lightning_and_lnox(
+                    state=st_tmp,
+                    rho_d=cr_rho_i, theta_m=cr_thm_i, q_v=cr_qv_i, q_c=cr_qc_i,
+                    q_i=cr_qi_i, q_p=cr_qp_i, w_stag=cr_w_i,
+                    z_c=zc_t_i, dz_c=dzc_t_i, area_cell=area_t_i,
+                    dx=float(dx_crm), dt=float(dt), dy=float(dx_crm),
+                    u_stag=opt_map_i["u"], v_stag=opt_map_i["v"],
+                    q_r_prog=opt_map_i["q_r"], q_s_prog=opt_map_i["q_s"], q_g_prog=opt_map_i["q_g"],
+                    n_c_prog=opt_map_i["n_c"], n_i_prog=opt_map_i["n_i"],
+                    n_s_prog=opt_map_i["n_s"], n_g_prog=opt_map_i["n_g"],
+                )
+                st_res = [st_tmp.q_chg, st_tmp.phi_e, st_tmp.e_mag, st_tmp.e_z]
+            else:
+                diag_i = compute_crm_lightning_and_lnox(
+                    rho_d=cr_rho_i, theta_m=cr_thm_i, q_v=cr_qv_i, q_i=cr_qi_i, q_p=cr_qp_i,
+                    w_stag=cr_w_i, z_c=zc_t_i, dz_c=dzc_t_i, area_cell=area_t_i,
+                    q_g_prog=opt_map_i["q_g"], q_s_prog=opt_map_i["q_s"],
+                )
+            return [
+                diag_i.flash_tot_sub, diag_i.flash_cg_sub, diag_i.f_cg_sub, diag_i.cold_cloud_km_sub,
+                diag_i.flash_tot_cell, diag_i.flash_cg_cell, diag_i.n_dep_lnox_sub, diag_i.n_dep_lnox_cell,
+            ] + st_res
+
+        _lt_uid = get_obj_cuda_graph_uid(explicit_state) if explicit_state is not None else get_obj_cuda_graph_uid(teacher_crm)
+        _cg_key = (
+            "ossp_teacher_3d_lt_only",
+            _lt_uid,
+            nz, int(z_c_host.shape[1]), n_t, ny_full, nx_full,
+            use_explicit, _opt_flags, round(float(dx_crm), 4), round(float(dt), 6), dtype,
+        )
+        _out = run_cuda_graph_cached(
+            _cg_key, _in_t, _tea_3d_lt_body,
+            warmup_calls=0, clone_outputs=False, suppress_inner_graphs=True, pool_tag=f"ossp_teacher_lt_only_{_lt_uid}",
+        )
+        if use_explicit:
+            assert explicit_state is not None
+            explicit_state.q_chg.copy_(_out[8])
+            explicit_state.phi_e = _out[9]
+            explicit_state.e_mag = _out[10]
+            explicit_state.e_z = _out[11]
+        return LightningDiagnostics(*_out[:8]), explicit_state
+
+    z_c_t = z_c_host.index_select(1, t_idx)
+    dz_c_t = dz_c_host.index_select(1, t_idx)
+    area_t = area_cell.index_select(0, t_idx)
+    if use_explicit:
+        diag_t = step_explicit_bulk_lightning_and_lnox(
+            state=explicit_state,
+            rho_d=teacher_crm.rho_d, theta_m=teacher_crm.theta_m, q_v=teacher_crm.q_v,
+            q_c=teacher_crm.q_c, q_i=teacher_crm.q_i, q_p=teacher_crm.q_p, w_stag=teacher_crm.w,
+            z_c=z_c_t, dz_c=dz_c_t, area_cell=area_t,
+            dx=float(dx_crm), dt=float(dt), dy=float(dx_crm),
+            u_stag=getattr(teacher_crm, "u", None), v_stag=getattr(teacher_crm, "v", None),
+            q_r_prog=getattr(teacher_crm, "q_r", None), q_s_prog=getattr(teacher_crm, "q_s", None),
+            q_g_prog=getattr(teacher_crm, "q_g", None), n_c_prog=getattr(teacher_crm, "n_c", None),
+            n_i_prog=getattr(teacher_crm, "n_i", None), n_s_prog=getattr(teacher_crm, "n_s", None),
+            n_g_prog=getattr(teacher_crm, "n_g", None),
+        )
+    else:
+        diag_t = compute_crm_lightning_and_lnox(
+            rho_d=teacher_crm.rho_d, theta_m=teacher_crm.theta_m, q_v=teacher_crm.q_v,
+            q_i=teacher_crm.q_i, q_p=teacher_crm.q_p, w_stag=teacher_crm.w,
+            z_c=z_c_t, dz_c=dz_c_t, area_cell=area_t,
+            q_g_prog=getattr(teacher_crm, "q_g", None), q_s_prog=getattr(teacher_crm, "q_s", None),
+        )
+    return diag_t, explicit_state
+
+
 def step_ossp_distilled_lightning(
     *,
     lightning_scheme: str,
@@ -1024,11 +1314,20 @@ def step_ossp_distilled_lightning(
     rain_t_3d: torch.Tensor | None = None,  # [n_t, ny_t, nx_t] detached-dwell teacher precip
     snow_t_3d: torch.Tensor | None = None,  # [n_t, ny_t, nx_t] detached-dwell teacher snow
     ccn_cell: torch.Tensor | None = None,   # [nc] cell-level aerosol CCN concentration [m^-3]
+    teacher_post_means: tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ] | None = None,                        # optional precomputed (rho, thm, qv, qc, qi, qp) [nz, n_t]
+    any_slot_rotated: bool = True,          # False skips 5D q_chg scatter/gather when pool did not rotate
+    student_only: bool = False,
+    teacher_only: bool = False,
+    precomputed_teacher_out: tuple[LightningDiagnostics, ExplicitLightningState | None] | None = None,
 ) -> tuple[LightningDiagnostics, ExplicitLightningState | None]:
     """Run genuine full-res 2 km CRM lightning on OSSP teacher cells & distill onto student cells.
 
     Supports both `lightning_scheme = "explicit_bulk"` (SCALE-LT 5-species charge + FFT-Thomas
     Poisson + breakdown on teacher pool only, ~16-40 MB VRAM) and `lightning_scheme = "diagnostic"`.
+    When `student_only=True` or `teacher_only=True`, decouples Student global Hurdle inference
+    from Teacher 3D CRM harvest/online-training for asynchronous stream overlap.
     """
     from aoba.lightning import compute_crm_lightning_and_lnox
 
@@ -1036,11 +1335,436 @@ def step_ossp_distilled_lightning(
     dtype = rho_host.dtype
     nz, nc = rho_host.shape
     n_t = int(t_idx.numel())
+    if student_only:
+        distill_state.net.eval()
+        feats_all, conv_gate = extract_lightning_distill_features(
+            rho_host, theta_m_host, q_v_host, q_c_host, q_i_host, q_p_host,
+            z_c_host, dz_c_host, rain_3d, snow_3d, buoy_sfc,
+            k_top_trop=k_top_trop, ccn_cell=ccn_cell,
+        )
+        if int(s_idx.numel()) > 0:
+            with torch.no_grad():
+                use_contig_lt = bool(has_pool) or (n_t * 4 < nc)
+                is_dist_lt = (
+                    hasattr(torch, "distributed")
+                    and torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                )
+                if distill_state.ema_tea_fl_gpu is None:
+                    distill_state.ema_tea_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+                    distill_state.ema_stu_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+                assert distill_state.ema_stu_fl_gpu is not None
+                if can_use_cuda_graph(dev) and has_pool and use_contig_lt and (not is_dist_lt):
+                    has_seen_storm_t = _has_seen_storm(distill_state, dtype)
+                    is_post_wup = distill_state.grad_updates >= 20
+                    warmup_alpha_val = (
+                        min(max(float(distill_state.grad_updates - 19) / 40.0, 0.0), 1.0)
+                        if is_post_wup
+                        else 0.0
+                    )
+                    warmup_alpha_t = torch.tensor(warmup_alpha_val, device=dev, dtype=dtype)
+                    area_w = area_cell.to(device=dev, dtype=dtype)
+
+                    def _ossp_stu_lt_only_cg_body(inp: list[torch.Tensor]) -> list[torch.Tensor]:
+                        feats_i, gate_i, rain_i, snow_i, area_w_i, storm_i, warmup_a_i = inp
+                        out_s = distill_state.net(feats_i)
+                        prec_s = torch.clamp(rain_i + snow_i, min=0.0)
+                        p_strike = torch.sigmoid(out_s[:, 0])
+                        log_rate = torch.clamp(F.softplus(out_s[:, 1]), max=9.0)
+                        f_cg_s = torch.sigmoid(out_s[:, 2])
+                        ccd_s = 15.0 * torch.sigmoid(out_s[:, 3])
+                        raw_flash_s = storm_i * gate_i * p_strike * (LIGHTNING_FLASH_LOG_SCALE * torch.expm1(log_rate))
+                        gain_ready = (distill_state.ema_stu_fl_gpu > 1.0e-15).to(dtype)
+                        jensen_gain = torch.where(
+                            gain_ready > 0.5,
+                            torch.clamp(
+                                distill_state.ema_tea_fl_gpu / torch.clamp(distill_state.ema_stu_fl_gpu, min=1.0e-18),
+                                min=0.25,
+                                max=6.5,
+                            ),
+                            torch.ones((), device=dev, dtype=dtype),
+                        )
+                        jensen_gain_smooth = 1.0 + warmup_a_i * (jensen_gain - 1.0)
+                        flash_cell_s = raw_flash_s * warmup_a_i * jensen_gain_smooth
+                        cg_cell_s = flash_cell_s * f_cg_s
+                        if prec_s.shape[-2] != ny_out or prec_s.shape[-1] != nx_out:
+                            prec_s = F.interpolate(prec_s.unsqueeze(1), size=(ny_out, nx_out), mode="nearest").squeeze(1)
+                        prec_mean = prec_s.mean(dim=(-2, -1), keepdim=True)
+                        rel_w = torch.where(
+                            prec_mean > 1.0e-10,
+                            0.5 + 0.5 * (prec_s / torch.clamp(prec_mean, min=1.0e-10)),
+                            torch.ones_like(prec_s),
+                        )
+                        rel_w = rel_w / torch.clamp(rel_w.mean(dim=(-2, -1), keepdim=True), min=1.0e-6)
+                        ft_sub = flash_cell_s.view(-1, 1, 1) * rel_w
+                        fcg_sub = cg_cell_s.view(-1, 1, 1) * rel_w
+                        fc_sub = f_cg_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
+                        ck_sub = ccd_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
+                        ft_cell = ft_sub.reshape(nc, -1).mean(dim=-1)
+                        fc_cell = fcg_sub.reshape(nc, -1).mean(dim=-1)
+                        lnox_local_sub = LNOX_KG_N_PER_FLASH * ft_sub
+                        lnox_cell = lnox_local_sub.reshape(nc, -1).mean(dim=-1)
+                        area_sum = torch.clamp(area_w_i.sum(), min=1.0)
+                        lnox_global_mean = (lnox_cell * area_w_i).sum() / area_sum
+                        ndep_sub = LNOX_LOCAL_DEP_FRAC * lnox_local_sub + (1.0 - LNOX_LOCAL_DEP_FRAC) * lnox_global_mean
+                        ndep_cell = ndep_sub.reshape(nc, -1).mean(dim=-1)
+                        return [ft_sub, fcg_sub, fc_sub, ck_sub, ft_cell, fc_cell, ndep_sub, ndep_cell]
+
+                    lt_cg_only_key = (
+                        "ossp_student_lightning_only",
+                        get_obj_cuda_graph_uid(distill_state.net),
+                        get_obj_cuda_graph_uid(distill_state),
+                        nc, ny_out, nx_out, tuple(rain_3d.shape), dtype,
+                    )
+                    lt_cg_out = run_cuda_graph_cached(
+                        lt_cg_only_key,
+                        [feats_all, conv_gate, rain_3d, snow_3d, area_w, has_seen_storm_t, warmup_alpha_t],
+                        _ossp_stu_lt_only_cg_body,
+                        warmup_calls=0,
+                        clone_outputs=False,
+                        pool_tag="ossp_student_lt_only",
+                    )
+                    distill_state.steps_seen += 1
+                    return LightningDiagnostics(*lt_cg_out), explicit_state
+
+                if use_contig_lt:
+                    out_s = distill_state.net(feats_all)
+                    gate_s = conv_gate
+                    prec_s = torch.clamp(rain_3d + snow_3d, min=0.0)
+                else:
+                    out_s = distill_state.net(feats_all[s_idx])
+                    gate_s = conv_gate[s_idx]
+                    prec_s = torch.clamp(rain_3d[s_idx] + snow_3d[s_idx], min=0.0)
+                p_strike = torch.sigmoid(out_s[:, 0])
+                log_rate = torch.clamp(F.softplus(out_s[:, 1]), max=9.0)
+                f_cg_s = torch.sigmoid(out_s[:, 2])
+                ccd_s = 15.0 * torch.sigmoid(out_s[:, 3])
+                warmup_alpha = min(max(float(distill_state.grad_updates - 19) / 40.0, 0.0), 1.0)
+                if distill_state.grad_updates >= 20:
+                    has_seen_storm = _has_seen_storm(distill_state, dtype)
+                    raw_flash_s = has_seen_storm * gate_s * p_strike * (LIGHTNING_FLASH_LOG_SCALE * torch.expm1(log_rate))
+                    gain_ready = (distill_state.ema_stu_fl_gpu > 1.0e-15).to(dtype)
+                    jensen_gain = torch.where(
+                        gain_ready > 0.5,
+                        torch.clamp(
+                            distill_state.ema_tea_fl_gpu / torch.clamp(distill_state.ema_stu_fl_gpu, min=1.0e-18),
+                            min=0.25,
+                            max=6.5,
+                        ),
+                        torch.ones((), device=dev, dtype=dtype),
+                    )
+                    jensen_gain_smooth = 1.0 + warmup_alpha * (jensen_gain - 1.0)
+                    flash_cell_s = raw_flash_s * warmup_alpha * jensen_gain_smooth
+                else:
+                    flash_cell_s = torch.zeros_like(gate_s)
+                cg_cell_s = flash_cell_s * f_cg_s
+                if prec_s.shape[-2] != ny_out or prec_s.shape[-1] != nx_out:
+                    prec_s = F.interpolate(prec_s.unsqueeze(1), size=(ny_out, nx_out), mode="nearest").squeeze(1)
+                prec_mean = prec_s.mean(dim=(-2, -1), keepdim=True)
+                rel_w = torch.where(
+                    prec_mean > 1.0e-10,
+                    0.5 + 0.5 * (prec_s / torch.clamp(prec_mean, min=1.0e-10)),
+                    torch.ones_like(prec_s),
+                )
+                rel_w = rel_w / torch.clamp(rel_w.mean(dim=(-2, -1), keepdim=True), min=1.0e-6)
+                if use_contig_lt:
+                    flash_tot_sub = flash_cell_s.view(-1, 1, 1) * rel_w
+                    flash_cg_sub = cg_cell_s.view(-1, 1, 1) * rel_w
+                    f_cg_sub = f_cg_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
+                    ccd_km_sub = ccd_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
+                else:
+                    flash_tot_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+                    flash_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+                    f_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+                    ccd_km_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+                    flash_tot_sub.index_copy_(0, s_idx, flash_cell_s.view(-1, 1, 1) * rel_w)
+                    flash_cg_sub.index_copy_(0, s_idx, cg_cell_s.view(-1, 1, 1) * rel_w)
+                    f_cg_sub.index_copy_(0, s_idx, f_cg_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous())
+                    ccd_km_sub.index_copy_(0, s_idx, ccd_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous())
+        else:
+            flash_tot_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+            flash_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+            f_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+            ccd_km_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+
+        last_tea = getattr(distill_state, "_last_teacher_diag", None)
+        if last_tea is not None and ((not has_pool) or distill_state.grad_updates < 20):
+            from aoba.crm_self_distill import resample_tile_2d
+
+            t_prev_idx, diag_prev = last_tea
+
+            def _map_t_prev(arr: torch.Tensor) -> torch.Tensor:
+                if arr.shape[-2] == ny_out and arr.shape[-1] == nx_out:
+                    return arr
+                return resample_tile_2d(arr, ny_out, nx_out)
+
+            flash_tot_sub.index_copy_(0, t_prev_idx, _map_t_prev(diag_prev.flash_tot_sub))
+            flash_cg_sub.index_copy_(0, t_prev_idx, _map_t_prev(diag_prev.flash_cg_sub))
+            f_cg_sub.index_copy_(0, t_prev_idx, _map_t_prev(diag_prev.f_cg_sub))
+            ccd_km_sub.index_copy_(0, t_prev_idx, _map_t_prev(diag_prev.cold_cloud_km_sub))
+
+        distill_state.steps_seen += 1
+        flash_tot_cell = flash_tot_sub.reshape(nc, -1).mean(dim=-1)
+        flash_cg_cell = flash_cg_sub.reshape(nc, -1).mean(dim=-1)
+        lnox_local_sub = LNOX_KG_N_PER_FLASH * flash_tot_sub
+        lnox_cell = lnox_local_sub.reshape(nc, -1).mean(dim=-1)
+        area_w = area_cell.to(device=dev, dtype=dtype)
+        area_sum = torch.clamp(global_sum(area_w.sum()), min=1.0)
+        lnox_global_mean = global_sum((lnox_cell * area_w).sum()) / area_sum
+        n_dep_lnox_sub = LNOX_LOCAL_DEP_FRAC * lnox_local_sub + (1.0 - LNOX_LOCAL_DEP_FRAC) * lnox_global_mean
+        n_dep_lnox_cell = n_dep_lnox_sub.reshape(nc, -1).mean(dim=-1)
+        return (
+            LightningDiagnostics(
+                flash_tot_sub=flash_tot_sub,
+                flash_cg_sub=flash_cg_sub,
+                f_cg_sub=f_cg_sub,
+                cold_cloud_km_sub=ccd_km_sub,
+                flash_tot_cell=flash_tot_cell,
+                flash_cg_cell=flash_cg_cell,
+                n_dep_lnox_sub=n_dep_lnox_sub,
+                n_dep_lnox_cell=n_dep_lnox_cell,
+            ),
+            explicit_state,
+        )
+
+    if teacher_only:
+        if precomputed_teacher_out is None:
+            explicit_state = sync_ossp_lightning_slots(
+                lightning_scheme=lightning_scheme,
+                explicit_state=explicit_state,
+                distill_state=distill_state,
+                teacher_crm=teacher_crm,
+                t_idx=t_idx,
+                nc=nc,
+                nz=nz,
+                any_slot_rotated=any_slot_rotated,
+            )
+            diag_t, explicit_state = run_ossp_teacher_3d_lightning_only(
+                lightning_scheme=lightning_scheme,
+                explicit_state=explicit_state,
+                teacher_crm=teacher_crm,
+                t_idx=t_idx,
+                z_c_host=z_c_host,
+                dz_c_host=dz_c_host,
+                area_cell=area_cell,
+                dx_crm=dx_crm,
+                dt=dt,
+            )
+        else:
+            diag_t, explicit_state = precomputed_teacher_out
+
+        use_explicit = str(lightning_scheme).strip().lower() == "explicit_bulk"
+        if distill_state.ema_loss_gpu is None or distill_state.ema_loss_valid_gpu is None:
+            distill_state.ema_loss_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+            distill_state.ema_loss_valid_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+        if distill_state.ema_val_corr_gpu is None or distill_state.ema_val_corr_valid_gpu is None:
+            distill_state.ema_val_corr_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+            distill_state.ema_val_corr_valid_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+        if distill_state.ema_tea_fl_gpu is None or distill_state.ema_stu_fl_gpu is None:
+            distill_state.ema_tea_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+            distill_state.ema_stu_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+
+        z_c_t = z_c_host.index_select(1, t_idx)
+        dz_c_t = dz_c_host.index_select(1, t_idx)
+        if has_pool and rain_t_3d is not None and snow_t_3d is not None:
+            if teacher_post_means is not None:
+                rho_tm, thm_tm, qv_tm, qc_tm, qi_tm, qp_tm = teacher_post_means
+            else:
+                rho_tm = teacher_crm.rho_d.mean(dim=(-2, -1))
+                inv_rtm = 1.0 / torch.clamp(rho_tm, min=1.0e-8)
+                thm_tm = (teacher_crm.rho_d * teacher_crm.theta_m).mean(dim=(-2, -1)) * inv_rtm
+                qv_tm = (teacher_crm.rho_d * teacher_crm.q_v).mean(dim=(-2, -1)) * inv_rtm
+                qc_tm = (teacher_crm.rho_d * teacher_crm.q_c).mean(dim=(-2, -1)) * inv_rtm
+                qi_tm = (teacher_crm.rho_d * teacher_crm.q_i).mean(dim=(-2, -1)) * inv_rtm
+                qp_tm = (teacher_crm.rho_d * teacher_crm.q_p).mean(dim=(-2, -1)) * inv_rtm
+            ccn_t = ccn_cell.index_select(0, t_idx) if ccn_cell is not None else None
+            x_t_full, conv_gate_t = extract_lightning_distill_features(
+                rho_tm, thm_tm, qv_tm, qc_tm, qi_tm, qp_tm,
+                z_c_t, dz_c_t, rain_t_3d, snow_t_3d, buoy_sfc.index_select(0, t_idx),
+                k_top_trop=k_top_trop, ccn_cell=ccn_t,
+            )
+            x_t = x_t_full.detach()
+        else:
+            feats_tmp, gate_tmp = extract_lightning_distill_features(
+                rho_host, theta_m_host, q_v_host, q_c_host, q_i_host, q_p_host,
+                z_c_host, dz_c_host, rain_3d, snow_3d, buoy_sfc,
+                k_top_trop=k_top_trop, ccn_cell=ccn_cell,
+            )
+            x_t = feats_tmp.index_select(0, t_idx).detach()
+            conv_gate_t = gate_tmp.index_select(0, t_idx)
+
+        min_dwell = 2 if use_explicit else 1
+        assert distill_state.slot_dwell_age is not None
+        mature_f = (distill_state.slot_dwell_age >= min_dwell).to(torch.float32)
+        fl_t = diag_t.flash_tot_cell.detach()
+        cg_t = diag_t.flash_cg_cell.detach()
+        ccd_t = diag_t.cold_cloud_km_sub.reshape(n_t, -1).amax(dim=-1).detach()
+        hit_t = (fl_t > 1.0e-14).to(torch.float32)
+        ccd_norm_t = torch.clamp(ccd_t / 15.0, 0.0, 1.0)
+
+        ptr_all0 = distill_state.all_ptr
+        sz_all0 = distill_state.all_size
+        distill_state.all_ptr, distill_state.all_size = _ring_push(distill_state.all_x, ptr_all0, sz_all0, x_t)
+        _ring_push(distill_state.all_hit, ptr_all0, sz_all0, hit_t)
+        _ring_push(distill_state.all_ccd, ptr_all0, sz_all0, ccd_norm_t)
+        _ring_push(distill_state.all_valid, ptr_all0, sz_all0, mature_f)
+
+        is_act = (fl_t > 1.0e-14) & (mature_f > 0.5)
+        k_top = min(max(32, n_t // 4), n_t)
+        rand_key = torch.where(is_act, torch.rand_like(fl_t) + 1.0, torch.zeros_like(fl_t))
+        top_key, top_idx = torch.topk(rand_key, k=k_top, dim=0)
+        top_valid = (top_key > 0.5).to(torch.float32)
+        top_fl = fl_t[top_idx]
+        top_x = x_t[top_idx]
+        top_y = torch.log1p(torch.clamp(top_fl, min=0.0) / LIGHTNING_FLASH_LOG_SCALE)
+        top_fcg = torch.clamp(cg_t[top_idx] / torch.clamp(top_fl, min=1.0e-18), 0.0, 1.0)
+        top_ccd = ccd_norm_t[top_idx]
+
+        if distill_state.act_ccd is None:
+            distill_state.act_ccd = torch.zeros_like(distill_state.act_y)
+        _ring_push_masked_active(distill_state, top_x, top_y, top_fcg, top_valid, top_ccd)
+        distill_state.teacher_frac_last = float(n_t) / float(max(nc, 1))
+
+        if distill_state.grad_updates >= 1:
+            with torch.no_grad():
+                distill_state.net.eval()
+                out_t_val = distill_state.net(x_t)
+                stu_val_t = (
+                    conv_gate_t
+                    * torch.sigmoid(out_t_val[:, 0])
+                    * (LIGHTNING_FLASH_LOG_SCALE * torch.expm1(torch.clamp(F.softplus(out_t_val[:, 1]), max=9.0)))
+                )
+                yt = torch.log1p(torch.clamp(fl_t, min=0.0) / LIGHTNING_FLASH_LOG_SCALE).to(torch.float32)
+                ys = torch.log1p(torch.clamp(stu_val_t, min=0.0) / LIGHTNING_FLASH_LOG_SCALE).to(torch.float32)
+                w_m = mature_f.to(torch.float32)
+                w_tot = w_m.sum()
+                w_sum = torch.clamp(w_tot, min=1.0)
+                mt = (w_m * yt).sum() / w_sum
+                ms = (w_m * ys).sum() / w_sum
+                dt_v = yt - mt
+                ds_v = ys - ms
+                cov = (w_m * dt_v * ds_v).sum()
+                vt = (w_m * dt_v * dt_v).sum()
+                vs = (w_m * ds_v * ds_v).sum()
+                has_var = ((w_tot >= 4.0) & (vt > 1.0e-10) & (vs > 1.0e-10)).to(torch.float32)
+                r_cur = torch.clamp(cov / torch.sqrt(torch.clamp(vt * vs, min=1.0e-20)), -1.0, 1.0)
+                alpha_r = torch.where(distill_state.ema_val_corr_valid_gpu < 0.5, has_var, 0.05 * has_var)
+                distill_state.ema_val_corr_gpu.mul_(1.0 - alpha_r).add_(alpha_r * r_cur)
+                distill_state.ema_val_corr_valid_gpu.copy_(torch.maximum(distill_state.ema_val_corr_valid_gpu, has_var))
+                if distill_state.grad_updates >= 20:
+                    has_seen_storm_t = _has_seen_storm(distill_state, torch.float32)
+                    mat_sum = torch.clamp(mature_f.sum(), min=1.0)
+                    tea_mean_cur = (fl_t * mature_f).sum() / mat_sum
+                    stu_mean_cur = ((has_seen_storm_t * stu_val_t) * mature_f).sum() / mat_sum
+                    has_mat = (mature_f.sum() > 0.5).to(torch.float32)
+                    alpha_base = max(1.0 / float(max(distill_state.steps_seen - 8, 1)), 2.5e-4)
+                    alpha_m = min(alpha_base, 0.20) * has_mat
+                    distill_state.ema_tea_fl_gpu.mul_(1.0 - alpha_m).add_(alpha_m * tea_mean_cur)
+                    distill_state.ema_stu_fl_gpu.mul_(1.0 - alpha_m).add_(alpha_m * stu_mean_cur)
+
+        if distill_state.all_size >= 32:
+            from aoba.runtime import run_cuda_graph_train_step
+
+            use_cg_lt = can_use_cuda_graph(dev)
+            if distill_state.steps_seen < 60 and distill_state.all_size < 1024:
+                n_lt_grad = 2
+            elif distill_state.steps_seen < 120:
+                n_lt_grad = 1
+            else:
+                n_lt_grad = 1 if (distill_state.steps_seen % 4 == 0) else 0
+            if n_lt_grad > 0:
+                b_all = 256 if use_cg_lt else min(256, distill_state.all_size)
+                b_act = min(128, max(int(distill_state.act_x.shape[0]), 1))
+
+                def _one_lt_grad_step_tea(inp: list[torch.Tensor]) -> list[torch.Tensor]:
+                    xa, ha, ca, wa = inp[0], inp[1], inp[2], inp[3]
+                    pred_a = distill_state.net(xa)
+                    w_m_sum = torch.clamp(wa.sum(), min=1.0)
+                    loss_hit = (
+                        F.binary_cross_entropy_with_logits(pred_a[:, 0], ha, reduction="none") * wa
+                    ).sum() / w_m_sum
+                    loss_ccd = (
+                        ((torch.sigmoid(pred_a[:, 3]) - ca) ** 2) * wa
+                    ).sum() / w_m_sum
+                    loss = loss_hit + 0.25 * loss_ccd
+                    if len(inp) == 9:
+                        xp, yp, fp, wp, cp = inp[4], inp[5], inp[6], inp[7], inp[8]
+                        pred_p = distill_state.net(xp)
+                        w_p_sum = torch.clamp(wp.sum(), min=1.0)
+                        has_p = (wp.sum() > 0.5).to(torch.float32)
+                        loss_rate = (
+                            F.smooth_l1_loss(F.softplus(pred_p[:, 1]), yp, reduction="none") * wp
+                        ).sum() / w_p_sum
+                        loss_fcg = (
+                            F.binary_cross_entropy_with_logits(pred_p[:, 2], fp, reduction="none") * wp
+                        ).sum() / w_p_sum
+                        loss_ccd_act = (
+                            ((torch.sigmoid(pred_p[:, 3]) - cp) ** 2) * wp
+                        ).sum() / w_p_sum
+                        loss = loss + has_p * (loss_rate + 0.35 * loss_fcg + 0.75 * loss_ccd_act)
+                    distill_state.opt.zero_grad(set_to_none=False)
+                    loss.backward()
+                    grads_lt = [p.grad for p in distill_state.net.parameters() if p.grad is not None]
+                    if grads_lt:
+                        norms_lt = torch._foreach_norm(grads_lt)
+                        tot_norm_lt = torch.linalg.vector_norm(torch.stack(norms_lt))
+                        clip_coef_lt = torch.clamp(2.0 / (tot_norm_lt + 1.0e-6), max=1.0)
+                        torch._foreach_mul_(grads_lt, clip_coef_lt)
+                    step_optimizer_zero_sync(distill_state.opt)
+                    return [loss.detach()]
+
+                with torch.enable_grad():
+                    distill_state.net.train()
+                    for _ in range(n_lt_grad):
+                        idx_a = torch.randint(0, distill_state.all_size, (b_all,), device=dev)
+                        step_in = [
+                            distill_state.all_x.index_select(0, idx_a),
+                            distill_state.all_hit.index_select(0, idx_a),
+                            distill_state.all_ccd.index_select(0, idx_a),
+                            distill_state.all_valid.index_select(0, idx_a),
+                        ]
+                        idx_p, wp_p = _sample_active_lightning_indices(distill_state, b_act, dev)
+                        assert distill_state.act_ccd is not None
+                        step_in.extend([
+                            distill_state.act_x.index_select(0, idx_p),
+                            distill_state.act_y.index_select(0, idx_p),
+                            distill_state.act_fcg.index_select(0, idx_p),
+                            wp_p,
+                            distill_state.act_ccd.index_select(0, idx_p),
+                        ])
+                        if use_cg_lt:
+                            g_key = ("lt_ml_train", get_obj_cuda_graph_uid(distill_state.net), b_all, b_act)
+                            loss_out = run_cuda_graph_train_step(
+                                g_key, step_in, _one_lt_grad_step_tea, warmup_calls=0, optimizer=distill_state.opt,
+                            )
+                        else:
+                            loss_out = _one_lt_grad_step_tea(step_in)
+                        distill_state.grad_updates += 1
+                        loss_val = loss_out[0].detach().to(torch.float32)
+                        is_fin = torch.isfinite(loss_val).to(torch.float32)
+                        loss_safe = torch.where(is_fin > 0.5, loss_val, torch.zeros_like(loss_val))
+                        alpha_l = torch.where(distill_state.ema_loss_valid_gpu < 0.5, is_fin, 0.05 * is_fin)
+                        distill_state.ema_loss_gpu.mul_(1.0 - alpha_l).add_(alpha_l * loss_safe)
+                        distill_state.ema_loss_valid_gpu.copy_(torch.maximum(distill_state.ema_loss_valid_gpu, is_fin))
+        distill_state._last_teacher_diag = (t_idx.detach().clone(), diag_t)  # type: ignore[attr-defined]
+        return diag_t, explicit_state
+
     _, _, ny_full, nx_full = teacher_crm.rho_d.shape
 
     # 1. Zero-sync GPU cell-to-slot continuity: preserve charge across slot reordering, reset new cells
     prev_ids = distill_state.slot_cell_ids
-    if prev_ids is None or int(prev_ids.numel()) != n_t or distill_state.slot_dwell_age is None:
+    _unrotated_fast = (
+        not bool(any_slot_rotated)
+        and prev_ids is not None
+        and int(prev_ids.numel()) == n_t
+        and distill_state.slot_dwell_age is not None
+    )
+    if _unrotated_fast:
+        assert distill_state.slot_dwell_age is not None
+        distill_state.slot_dwell_age.add_(1)
+        kept = torch.ones((n_t,), device=dev, dtype=torch.bool)
+        src_slot = torch.empty((0,), device=dev, dtype=torch.int64)
+    elif prev_ids is None or int(prev_ids.numel()) != n_t or distill_state.slot_dwell_age is None:
         distill_state.slot_cell_ids = t_idx.detach().clone()
         distill_state.slot_dwell_age = torch.ones((n_t,), device=dev, dtype=torch.int32)
         kept = torch.zeros((n_t,), device=dev, dtype=torch.bool)
@@ -1065,6 +1789,14 @@ def step_ossp_distilled_lightning(
             torch.ones_like(distill_state.slot_dwell_age),
         )
 
+    # 1b. Pre-initialize persistent EMA scalar buffers before CUDA Graph capture
+    if distill_state.ema_loss_gpu is None or distill_state.ema_loss_valid_gpu is None:
+        distill_state.ema_loss_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+        distill_state.ema_loss_valid_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+    if distill_state.ema_val_corr_gpu is None or distill_state.ema_val_corr_valid_gpu is None:
+        distill_state.ema_val_corr_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+        distill_state.ema_val_corr_valid_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+
     # 2. Execute 100% genuine 2 km CRM lightning strictly on active teacher columns (`[nz, n_t, ny_full, nx_full]`)
     use_explicit = str(lightning_scheme).strip().lower() == "explicit_bulk"
     if use_explicit:
@@ -1072,127 +1804,360 @@ def step_ossp_distilled_lightning(
             explicit_state = init_explicit_lightning_state(
                 nz=nz, n_cells=n_t, ny=ny_full, nx=nx_full, device=dev, dtype=dtype,
             )
-        else:
+        elif not _unrotated_fast:
             # Zero-sync unconditional slot gather + mask: shifted dwelling cells follow their host cell ID
             keep_mask = kept.to(dtype).view(1, 1, n_t, 1, 1)
             explicit_state.q_chg = explicit_state.q_chg.index_select(2, src_slot) * keep_mask
 
-        z_c_t = z_c_host.index_select(1, t_idx)
-        dz_c_t = dz_c_host.index_select(1, t_idx)
-        diag_t = step_explicit_bulk_lightning_and_lnox(
-            state=explicit_state,
-            rho_d=teacher_crm.rho_d,
-            theta_m=teacher_crm.theta_m,
-            q_v=teacher_crm.q_v,
-            q_c=teacher_crm.q_c,
-            q_i=teacher_crm.q_i,
-            q_p=teacher_crm.q_p,
-            w_stag=teacher_crm.w,
-            z_c=z_c_t,
-            dz_c=dz_c_t,
-            area_cell=area_cell.index_select(0, t_idx),
-            dx=float(dx_crm),
-            dt=float(dt),
-            dy=float(dx_crm),
-            u_stag=getattr(teacher_crm, "u", None),
-            v_stag=getattr(teacher_crm, "v", None),
-            q_r_prog=getattr(teacher_crm, "q_r", None),
-            q_s_prog=getattr(teacher_crm, "q_s", None),
-            q_g_prog=getattr(teacher_crm, "q_g", None),
-            n_c_prog=getattr(teacher_crm, "n_c", None),
-            n_i_prog=getattr(teacher_crm, "n_i", None),
-            n_s_prog=getattr(teacher_crm, "n_s", None),
-            n_g_prog=getattr(teacher_crm, "n_g", None),
-        )
-    else:
-        z_c_t = z_c_host.index_select(1, t_idx)
-        dz_c_t = dz_c_host.index_select(1, t_idx)
-        diag_t = compute_crm_lightning_and_lnox(
-            rho_d=teacher_crm.rho_d,
-            theta_m=teacher_crm.theta_m,
-            q_v=teacher_crm.q_v,
-            q_i=teacher_crm.q_i,
-            q_p=teacher_crm.q_p,
-            w_stag=teacher_crm.w,
-            z_c=z_c_t,
-            dz_c=dz_c_t,
-            area_cell=area_cell.index_select(0, t_idx),
-            q_g_prog=getattr(teacher_crm, "q_g", None),
-            q_s_prog=getattr(teacher_crm, "q_s", None),
-        )
-
-    # 3. Extract 15 universal physical column features across all host cells; when detached-dwell
-    #    SparseCRMPool (`has_pool=True`) is active, extract teacher training features directly from
-    #    `teacher_crm`'s own post-step column mean so `(x_t, fl_t)` pairs are 100% matched.
-    feats_all, conv_gate = extract_lightning_distill_features(
-        rho_host, theta_m_host, q_v_host, q_c_host, q_i_host, q_p_host,
-        z_c_host, dz_c_host, rain_3d, snow_3d, buoy_sfc,
-        k_top_trop=k_top_trop, ccn_cell=ccn_cell,
+    _is_dist_tea = (
+        hasattr(torch, "distributed")
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
     )
-    if has_pool and rain_t_3d is not None and snow_t_3d is not None:
-        rho_tm = teacher_crm.rho_d.mean(dim=(-2, -1))
-        inv_rtm = 1.0 / torch.clamp(rho_tm, min=1.0e-8)
-        ccn_t = ccn_cell.index_select(0, t_idx) if ccn_cell is not None else None
-        x_t_full, conv_gate_t = extract_lightning_distill_features(
-            rho_tm,
-            (teacher_crm.rho_d * teacher_crm.theta_m).mean(dim=(-2, -1)) * inv_rtm,
-            (teacher_crm.rho_d * teacher_crm.q_v).mean(dim=(-2, -1)) * inv_rtm,
-            (teacher_crm.rho_d * teacher_crm.q_c).mean(dim=(-2, -1)) * inv_rtm,
-            (teacher_crm.rho_d * teacher_crm.q_i).mean(dim=(-2, -1)) * inv_rtm,
-            (teacher_crm.rho_d * teacher_crm.q_p).mean(dim=(-2, -1)) * inv_rtm,
-            z_c_t,
-            dz_c_t,
-            rain_t_3d,
-            snow_t_3d,
-            buoy_sfc.index_select(0, t_idx),
-            k_top_trop=k_top_trop,
-            ccn_cell=ccn_t,
+    _can_cg_teacher_lt = (
+        can_use_cuda_graph(dev)
+        and has_pool
+        and rain_t_3d is not None
+        and snow_t_3d is not None
+        and teacher_post_means is not None
+        and (not _is_dist_tea)
+        and ((not use_explicit) or (explicit_state is not None))
+    )
+    if _can_cg_teacher_lt:
+        assert teacher_post_means is not None
+        assert rain_t_3d is not None and snow_t_3d is not None
+        rho_tm_0, thm_tm_0, qv_tm_0, qc_tm_0, qi_tm_0, qp_tm_0 = teacher_post_means
+        _opt_tea_attrs = ("u", "v", "q_r", "q_s", "q_g", "n_c", "n_i", "n_s", "n_g")
+        _opt_tea_flags = tuple(getattr(teacher_crm, a, None) is not None for a in _opt_tea_attrs)
+        _opt_tea_vals = [getattr(teacher_crm, a) for a, has_a in zip(_opt_tea_attrs, _opt_tea_flags) if has_a]
+        _has_ccn_lt = ccn_cell is not None
+        _has_grad_val_lt = distill_state.grad_updates >= 1
+        _k_top_lt = min(max(32, n_t // 4), n_t)
+        _min_dwell_lt = 2 if use_explicit else 1
+        _tea_cg_in: list[torch.Tensor] = [
+            rho_host, theta_m_host, q_v_host, q_c_host, q_i_host, q_p_host,
+            z_c_host, dz_c_host, rain_3d, snow_3d, buoy_sfc, area_cell,
+            t_idx, distill_state.slot_dwell_age,
+            teacher_crm.rho_d, teacher_crm.theta_m, teacher_crm.q_v,
+            teacher_crm.q_c, teacher_crm.q_i, teacher_crm.q_p, teacher_crm.w,
+            rain_t_3d, snow_t_3d,
+            rho_tm_0, thm_tm_0, qv_tm_0, qc_tm_0, qi_tm_0, qp_tm_0,
+        ]
+        if _has_ccn_lt:
+            assert ccn_cell is not None
+            _tea_cg_in.append(ccn_cell)
+        if use_explicit:
+            assert explicit_state is not None
+            _tea_cg_in.append(explicit_state.q_chg)
+        _tea_cg_in.extend(_opt_tea_vals)
+
+        if _has_grad_val_lt:
+            distill_state.net.eval()
+
+        def _ossp_teacher_lt_cg_body(inp: list[torch.Tensor]) -> list[torch.Tensor]:
+            (
+                rho_h_i, thm_h_i, qv_h_i, qc_h_i, qi_h_i, qp_h_i,
+                zc_h_i, dzc_h_i, rn_3_i, sn_3_i, buoy_i, area_i,
+                ti_i, dwell_i,
+                cr_rho_i, cr_thm_i, cr_qv_i, cr_qc_i, cr_qi_i, cr_qp_i, cr_w_i,
+                rn_t_i, sn_t_i,
+                rtm_i, thtm_i, qvtm_i, qctm_i, qitm_i, qptm_i,
+            ) = inp[:29]
+            idx_c = 29
+            ccn_c_i = inp[idx_c] if _has_ccn_lt else None
+            if _has_ccn_lt:
+                idx_c += 1
+            q_chg_i = inp[idx_c] if use_explicit else None
+            if use_explicit:
+                idx_c += 1
+            opt_map_i: dict[str, torch.Tensor | None] = {}
+            for a, has_a in zip(_opt_tea_attrs, _opt_tea_flags):
+                if has_a:
+                    opt_map_i[a] = inp[idx_c]
+                    idx_c += 1
+                else:
+                    opt_map_i[a] = None
+
+            zc_t_i = zc_h_i.index_select(1, ti_i)
+            dzc_t_i = dzc_h_i.index_select(1, ti_i)
+            area_t_i = area_i.index_select(0, ti_i)
+            st_res_tensors: list[torch.Tensor] = []
+            if use_explicit:
+                assert q_chg_i is not None
+                st_tmp = ExplicitLightningState(
+                    q_chg=q_chg_i.clone(),
+                    phi_e=torch.empty(0, device=dev, dtype=dtype),
+                    e_mag=torch.empty(0, device=dev, dtype=dtype),
+                    e_z=torch.empty(0, device=dev, dtype=dtype),
+                )
+                diag_i = step_explicit_bulk_lightning_and_lnox(
+                    state=st_tmp,
+                    rho_d=cr_rho_i,
+                    theta_m=cr_thm_i,
+                    q_v=cr_qv_i,
+                    q_c=cr_qc_i,
+                    q_i=cr_qi_i,
+                    q_p=cr_qp_i,
+                    w_stag=cr_w_i,
+                    z_c=zc_t_i,
+                    dz_c=dzc_t_i,
+                    area_cell=area_t_i,
+                    dx=float(dx_crm),
+                    dt=float(dt),
+                    dy=float(dx_crm),
+                    u_stag=opt_map_i["u"],
+                    v_stag=opt_map_i["v"],
+                    q_r_prog=opt_map_i["q_r"],
+                    q_s_prog=opt_map_i["q_s"],
+                    q_g_prog=opt_map_i["q_g"],
+                    n_c_prog=opt_map_i["n_c"],
+                    n_i_prog=opt_map_i["n_i"],
+                    n_s_prog=opt_map_i["n_s"],
+                    n_g_prog=opt_map_i["n_g"],
+                )
+                st_res_tensors = [st_tmp.q_chg, st_tmp.phi_e, st_tmp.e_mag, st_tmp.e_z]
+            else:
+                diag_i = compute_crm_lightning_and_lnox(
+                    rho_d=cr_rho_i,
+                    theta_m=cr_thm_i,
+                    q_v=cr_qv_i,
+                    q_i=cr_qi_i,
+                    q_p=cr_qp_i,
+                    w_stag=cr_w_i,
+                    z_c=zc_t_i,
+                    dz_c=dzc_t_i,
+                    area_cell=area_t_i,
+                    q_g_prog=opt_map_i["q_g"],
+                    q_s_prog=opt_map_i["q_s"],
+                )
+
+            feats_i, conv_gate_i = extract_lightning_distill_features(
+                rho_h_i, thm_h_i, qv_h_i, qc_h_i, qi_h_i, qp_h_i,
+                zc_h_i, dzc_h_i, rn_3_i, sn_3_i, buoy_i,
+                k_top_trop=k_top_trop, ccn_cell=ccn_c_i,
+            )
+            ccn_t_i = ccn_c_i.index_select(0, ti_i) if ccn_c_i is not None else None
+            x_t_full_i, conv_gate_t_i = extract_lightning_distill_features(
+                rtm_i, thtm_i, qvtm_i, qctm_i, qitm_i, qptm_i,
+                zc_t_i, dzc_t_i, rn_t_i, sn_t_i, buoy_i.index_select(0, ti_i),
+                k_top_trop=k_top_trop, ccn_cell=ccn_t_i,
+            )
+            x_t_i = x_t_full_i.detach()
+
+            mature_i = (dwell_i >= _min_dwell_lt).to(torch.float32)
+            fl_i = diag_i.flash_tot_cell.detach()
+            cg_i = diag_i.flash_cg_cell.detach()
+            ccd_i = diag_i.cold_cloud_km_sub.reshape(n_t, -1).amax(dim=-1).detach()
+            hit_i = (fl_i > 1.0e-14).to(torch.float32)
+            ccd_norm_i = torch.clamp(ccd_i / 15.0, 0.0, 1.0)
+
+            is_act_i = (fl_i > 1.0e-14) & (mature_i > 0.5)
+            rand_key_i = torch.where(is_act_i, torch.rand_like(fl_i) + 1.0, torch.zeros_like(fl_i))
+            top_key_i, top_idx_i = torch.topk(rand_key_i, k=_k_top_lt, dim=0)
+            top_valid_i = (top_key_i > 0.5).to(torch.float32)
+            top_fl_i = fl_i[top_idx_i]
+            top_x_i = x_t_i[top_idx_i]
+            top_y_i = torch.log1p(torch.clamp(top_fl_i, min=0.0) / LIGHTNING_FLASH_LOG_SCALE)
+            top_fcg_i = torch.clamp(cg_i[top_idx_i] / torch.clamp(top_fl_i, min=1.0e-18), 0.0, 1.0)
+            top_ccd_i = ccd_norm_i[top_idx_i]
+
+            if _has_grad_val_lt:
+                with torch.no_grad():
+                    out_t_val_i = distill_state.net(x_t_i)
+                    stu_val_i = (
+                        conv_gate_t_i
+                        * torch.sigmoid(out_t_val_i[:, 0])
+                        * (LIGHTNING_FLASH_LOG_SCALE * torch.expm1(torch.clamp(F.softplus(out_t_val_i[:, 1]), max=9.0)))
+                    )
+                    yt_i = torch.log1p(torch.clamp(fl_i, min=0.0) / LIGHTNING_FLASH_LOG_SCALE).to(torch.float32)
+                    ys_i = torch.log1p(torch.clamp(stu_val_i, min=0.0) / LIGHTNING_FLASH_LOG_SCALE).to(torch.float32)
+                    w_m_i = mature_i.to(torch.float32)
+                    w_tot_i = w_m_i.sum()
+                    w_sum_i = torch.clamp(w_tot_i, min=1.0)
+                    mt_i = (w_m_i * yt_i).sum() / w_sum_i
+                    ms_i = (w_m_i * ys_i).sum() / w_sum_i
+                    dt_v_i = yt_i - mt_i
+                    ds_v_i = ys_i - ms_i
+                    cov_i = (w_m_i * dt_v_i * ds_v_i).sum()
+                    vt_i = (w_m_i * dt_v_i * dt_v_i).sum()
+                    vs_i = (w_m_i * ds_v_i * ds_v_i).sum()
+                    has_var_i = ((w_tot_i >= 4.0) & (vt_i > 1.0e-10) & (vs_i > 1.0e-10)).to(torch.float32)
+                    r_cur_i = torch.clamp(cov_i / torch.sqrt(torch.clamp(vt_i * vs_i, min=1.0e-20)), -1.0, 1.0)
+                    alpha_r_i = torch.where(distill_state.ema_val_corr_valid_gpu < 0.5, has_var_i, 0.05 * has_var_i)
+                    distill_state.ema_val_corr_gpu.mul_(1.0 - alpha_r_i).add_(alpha_r_i * r_cur_i)
+                    distill_state.ema_val_corr_valid_gpu.copy_(torch.maximum(distill_state.ema_val_corr_valid_gpu, has_var_i))
+
+            return [
+                feats_i, conv_gate_i, x_t_i, fl_i, hit_i, ccd_norm_i, mature_i,
+                top_x_i, top_y_i, top_fcg_i, top_valid_i, top_ccd_i,
+                diag_i.flash_tot_sub, diag_i.flash_cg_sub, diag_i.f_cg_sub, diag_i.cold_cloud_km_sub,
+            ] + st_res_tensors
+
+        lt_tea_cg_key = (
+            "ossp_teacher_lightning",
+            get_obj_cuda_graph_uid(distill_state),
+            get_obj_cuda_graph_uid(distill_state.net),
+            nz, nc, n_t, ny_full, nx_full, tuple(rain_3d.shape),
+            use_explicit, _has_ccn_lt, _has_grad_val_lt, _opt_tea_flags,
+            round(float(dx_crm), 4), round(float(dt), 6), k_top_trop, dtype,
         )
-        x_t = x_t_full.detach()
+        tea_cg_out = run_cuda_graph_cached(
+            lt_tea_cg_key,
+            _tea_cg_in,
+            _ossp_teacher_lt_cg_body,
+            warmup_calls=0,
+            clone_outputs=False,
+            suppress_inner_graphs=True,
+            pool_tag="ossp_teacher_lt",
+        )
+        (
+            feats_all, conv_gate, x_t, fl_t, hit_t, ccd_norm_t, mature_f,
+            top_x, top_y, top_fcg, top_valid, top_ccd,
+            _dt_ft_sub, _dt_fcg_sub, _dt_fc_sub, _dt_ccd_sub,
+        ) = tea_cg_out[:16]
+        if use_explicit:
+            assert explicit_state is not None
+            explicit_state.q_chg.copy_(tea_cg_out[16])
+            explicit_state.phi_e = tea_cg_out[17]
+            explicit_state.e_mag = tea_cg_out[18]
+            explicit_state.e_z = tea_cg_out[19]
+        diag_t = LightningDiagnostics(
+            flash_tot_sub=_dt_ft_sub,
+            flash_cg_sub=_dt_fcg_sub,
+            f_cg_sub=_dt_fc_sub,
+            cold_cloud_km_sub=_dt_ccd_sub,
+            flash_tot_cell=fl_t,
+            flash_cg_cell=_dt_fcg_sub.reshape(n_t, -1).mean(dim=-1),
+            n_dep_lnox_sub=_dt_ft_sub,
+            n_dep_lnox_cell=fl_t,
+        )
+
+        ptr_all0 = distill_state.all_ptr
+        sz_all0 = distill_state.all_size
+        distill_state.all_ptr, distill_state.all_size = _ring_push(distill_state.all_x, ptr_all0, sz_all0, x_t)
+        _ring_push(distill_state.all_hit, ptr_all0, sz_all0, hit_t)
+        _ring_push(distill_state.all_ccd, ptr_all0, sz_all0, ccd_norm_t)
+        _ring_push(distill_state.all_valid, ptr_all0, sz_all0, mature_f)
     else:
-        x_t = feats_all.index_select(0, t_idx).detach()
-        conv_gate_t = conv_gate.index_select(0, t_idx)
+        if use_explicit:
+            z_c_t = z_c_host.index_select(1, t_idx)
+            dz_c_t = dz_c_host.index_select(1, t_idx)
+            diag_t = step_explicit_bulk_lightning_and_lnox(
+                state=explicit_state,
+                rho_d=teacher_crm.rho_d,
+                theta_m=teacher_crm.theta_m,
+                q_v=teacher_crm.q_v,
+                q_c=teacher_crm.q_c,
+                q_i=teacher_crm.q_i,
+                q_p=teacher_crm.q_p,
+                w_stag=teacher_crm.w,
+                z_c=z_c_t,
+                dz_c=dz_c_t,
+                area_cell=area_cell.index_select(0, t_idx),
+                dx=float(dx_crm),
+                dt=float(dt),
+                dy=float(dx_crm),
+                u_stag=getattr(teacher_crm, "u", None),
+                v_stag=getattr(teacher_crm, "v", None),
+                q_r_prog=getattr(teacher_crm, "q_r", None),
+                q_s_prog=getattr(teacher_crm, "q_s", None),
+                q_g_prog=getattr(teacher_crm, "q_g", None),
+                n_c_prog=getattr(teacher_crm, "n_c", None),
+                n_i_prog=getattr(teacher_crm, "n_i", None),
+                n_s_prog=getattr(teacher_crm, "n_s", None),
+                n_g_prog=getattr(teacher_crm, "n_g", None),
+            )
+        else:
+            z_c_t = z_c_host.index_select(1, t_idx)
+            dz_c_t = dz_c_host.index_select(1, t_idx)
+            diag_t = compute_crm_lightning_and_lnox(
+                rho_d=teacher_crm.rho_d,
+                theta_m=teacher_crm.theta_m,
+                q_v=teacher_crm.q_v,
+                q_i=teacher_crm.q_i,
+                q_p=teacher_crm.q_p,
+                w_stag=teacher_crm.w,
+                z_c=z_c_t,
+                dz_c=dz_c_t,
+                area_cell=area_cell.index_select(0, t_idx),
+                q_g_prog=getattr(teacher_crm, "q_g", None),
+                q_s_prog=getattr(teacher_crm, "q_s", None),
+            )
 
-    # 4. Zero-sync fixed-shape push of teacher samples into all-sky & top-k active-storm Hurdle buffers
-    min_dwell = 2 if use_explicit else 1
-    mature_f = (distill_state.slot_dwell_age >= min_dwell).to(torch.float32)
-    fl_t = diag_t.flash_tot_cell.detach()
-    cg_t = diag_t.flash_cg_cell.detach()
-    ccd_t = diag_t.cold_cloud_km_sub.reshape(n_t, -1).amax(dim=-1).detach()
-    hit_t = (fl_t > 1.0e-14).to(torch.float32)
-    ccd_norm_t = torch.clamp(ccd_t / 15.0, 0.0, 1.0)
+        # 3. Extract 15 universal physical column features across all host cells; when detached-dwell
+        #    SparseCRMPool (`has_pool=True`) is active, extract teacher training features directly from
+        #    `teacher_crm`'s own post-step column mean so `(x_t, fl_t)` pairs are 100% matched.
+        feats_all, conv_gate = extract_lightning_distill_features(
+            rho_host, theta_m_host, q_v_host, q_c_host, q_i_host, q_p_host,
+            z_c_host, dz_c_host, rain_3d, snow_3d, buoy_sfc,
+            k_top_trop=k_top_trop, ccn_cell=ccn_cell,
+        )
+        if has_pool and rain_t_3d is not None and snow_t_3d is not None:
+            if teacher_post_means is not None:
+                rho_tm, thm_tm, qv_tm, qc_tm, qi_tm, qp_tm = teacher_post_means
+            else:
+                rho_tm = teacher_crm.rho_d.mean(dim=(-2, -1))
+                inv_rtm = 1.0 / torch.clamp(rho_tm, min=1.0e-8)
+                thm_tm = (teacher_crm.rho_d * teacher_crm.theta_m).mean(dim=(-2, -1)) * inv_rtm
+                qv_tm = (teacher_crm.rho_d * teacher_crm.q_v).mean(dim=(-2, -1)) * inv_rtm
+                qc_tm = (teacher_crm.rho_d * teacher_crm.q_c).mean(dim=(-2, -1)) * inv_rtm
+                qi_tm = (teacher_crm.rho_d * teacher_crm.q_i).mean(dim=(-2, -1)) * inv_rtm
+                qp_tm = (teacher_crm.rho_d * teacher_crm.q_p).mean(dim=(-2, -1)) * inv_rtm
+            ccn_t = ccn_cell.index_select(0, t_idx) if ccn_cell is not None else None
+            x_t_full, conv_gate_t = extract_lightning_distill_features(
+                rho_tm,
+                thm_tm,
+                qv_tm,
+                qc_tm,
+                qi_tm,
+                qp_tm,
+                z_c_t,
+                dz_c_t,
+                rain_t_3d,
+                snow_t_3d,
+                buoy_sfc.index_select(0, t_idx),
+                k_top_trop=k_top_trop,
+                ccn_cell=ccn_t,
+            )
+            x_t = x_t_full.detach()
+        else:
+            x_t = feats_all.index_select(0, t_idx).detach()
+            conv_gate_t = conv_gate.index_select(0, t_idx)
 
-    ptr_all0 = distill_state.all_ptr
-    sz_all0 = distill_state.all_size
-    distill_state.all_ptr, distill_state.all_size = _ring_push(distill_state.all_x, ptr_all0, sz_all0, x_t)
-    _ring_push(distill_state.all_hit, ptr_all0, sz_all0, hit_t)
-    _ring_push(distill_state.all_ccd, ptr_all0, sz_all0, ccd_norm_t)
-    _ring_push(distill_state.all_valid, ptr_all0, sz_all0, mature_f)
+        # 4. Zero-sync fixed-shape push of teacher samples into all-sky & top-k active-storm Hurdle buffers
+        min_dwell = 2 if use_explicit else 1
+        mature_f = (distill_state.slot_dwell_age >= min_dwell).to(torch.float32)
+        fl_t = diag_t.flash_tot_cell.detach()
+        cg_t = diag_t.flash_cg_cell.detach()
+        ccd_t = diag_t.cold_cloud_km_sub.reshape(n_t, -1).amax(dim=-1).detach()
+        hit_t = (fl_t > 1.0e-14).to(torch.float32)
+        ccd_norm_t = torch.clamp(ccd_t / 15.0, 0.0, 1.0)
 
-    # Fixed-shape UNBIASED active-storm extraction (zero `.item()` / `nonzero()` CPU-GPU sync!):
-    # rank active flashing teacher cells by a uniform random key in [1, 2) rather than by `fl_t`,
-    # eliminating upper-tail `topk` selection bias at high resolution (e.g. AG6 n_t=640 where 100+
-    # cells flash per step and `topk(fl_t, 16)` would train only on the top-2% extreme supercells!).
-    is_act = (fl_t > 1.0e-14) & (mature_f > 0.5)
-    k_top = min(max(32, n_t // 4), n_t)
-    rand_key = torch.where(is_act, torch.rand_like(fl_t) + 1.0, torch.zeros_like(fl_t))
-    top_key, top_idx = torch.topk(rand_key, k=k_top, dim=0)
-    top_valid = (top_key > 0.5).to(torch.float32)
-    top_fl = fl_t[top_idx]
-    top_x = x_t[top_idx]
-    top_y = torch.log1p(torch.clamp(top_fl, min=0.0) / LIGHTNING_FLASH_LOG_SCALE)
-    top_fcg = torch.clamp(cg_t[top_idx] / torch.clamp(top_fl, min=1.0e-18), 0.0, 1.0)
-    top_ccd = ccd_norm_t[top_idx]
+        ptr_all0 = distill_state.all_ptr
+        sz_all0 = distill_state.all_size
+        distill_state.all_ptr, distill_state.all_size = _ring_push(distill_state.all_x, ptr_all0, sz_all0, x_t)
+        _ring_push(distill_state.all_hit, ptr_all0, sz_all0, hit_t)
+        _ring_push(distill_state.all_ccd, ptr_all0, sz_all0, ccd_norm_t)
+        _ring_push(distill_state.all_valid, ptr_all0, sz_all0, mature_f)
+
+        # Fixed-shape UNBIASED active-storm extraction (zero `.item()` / `nonzero()` CPU-GPU sync!):
+        # rank active flashing teacher cells by a uniform random key in [1, 2) rather than by `fl_t`,
+        # eliminating upper-tail `topk` selection bias at high resolution (e.g. AG6 n_t=640 where 100+
+        # cells flash per step and `topk(fl_t, 16)` would train only on the top-2% extreme supercells!).
+        is_act = (fl_t > 1.0e-14) & (mature_f > 0.5)
+        k_top = min(max(32, n_t // 4), n_t)
+        rand_key = torch.where(is_act, torch.rand_like(fl_t) + 1.0, torch.zeros_like(fl_t))
+        top_key, top_idx = torch.topk(rand_key, k=k_top, dim=0)
+        top_valid = (top_key > 0.5).to(torch.float32)
+        top_fl = fl_t[top_idx]
+        top_x = x_t[top_idx]
+        top_y = torch.log1p(torch.clamp(top_fl, min=0.0) / LIGHTNING_FLASH_LOG_SCALE)
+        top_fcg = torch.clamp(cg_t[top_idx] / torch.clamp(top_fl, min=1.0e-18), 0.0, 1.0)
+        top_ccd = ccd_norm_t[top_idx]
 
     if distill_state.act_ccd is None:
         distill_state.act_ccd = torch.zeros_like(distill_state.act_y)
-    ptr_act0 = distill_state.act_ptr
-    sz_act0 = distill_state.act_size
-    distill_state.act_ptr, distill_state.act_size = _ring_push(distill_state.act_x, ptr_act0, sz_act0, top_x)
-    _ring_push(distill_state.act_y, ptr_act0, sz_act0, top_y)
-    _ring_push(distill_state.act_fcg, ptr_act0, sz_act0, top_fcg)
-    _ring_push(distill_state.act_valid, ptr_act0, sz_act0, top_valid)
-    _ring_push(distill_state.act_ccd, ptr_act0, sz_act0, top_ccd)
+    _ring_push_masked_active(distill_state, top_x, top_y, top_fcg, top_valid, top_ccd)
 
     distill_state.teacher_frac_last = float(n_t) / float(max(nc, 1))
     if distill_state.ema_loss_gpu is None or distill_state.ema_loss_valid_gpu is None:
@@ -1204,7 +2169,7 @@ def step_ossp_distilled_lightning(
 
     # Pre-update shadow validation correlation (teacher vs. current student on mature teacher cells;
     # pure float32, zero mid-step CPU-GPU sync, safe on both NVIDIA CUDA and Apple Silicon MPS).
-    if distill_state.grad_updates >= 1:
+    if (not _can_cg_teacher_lt) and distill_state.grad_updates >= 1:
         with torch.no_grad():
             distill_state.net.eval()
             out_t_val = distill_state.net(x_t)
@@ -1234,19 +2199,18 @@ def step_ossp_distilled_lightning(
     # 5. Online Hurdle MLP training (2 grad steps during initial fill, 1 step during ramp-up,
     #    1 step every 4th step in steady state; 100% teacher data still pushed every step!)
     if distill_state.all_size >= 32:
-        from aoba.runtime import can_use_cuda_graph, run_cuda_graph_train_step
+        from aoba.runtime import run_cuda_graph_train_step
 
         use_cg_lt = can_use_cuda_graph(dev)
-        if distill_state.all_size < 1024:
+        if distill_state.steps_seen < 60 and distill_state.all_size < 1024:
             n_lt_grad = 2
-        elif distill_state.all_size < 4096 or distill_state.steps_seen < 120:
+        elif distill_state.steps_seen < 120:
             n_lt_grad = 1
         else:
             n_lt_grad = 1 if (distill_state.steps_seen % 4 == 0) else 0
         if n_lt_grad > 0:
-            b_all = min(256, distill_state.all_size)
-            b_act = min(128, distill_state.act_size)
-            has_act_batch = b_act >= 4
+            b_all = 256 if use_cg_lt else min(256, distill_state.all_size)
+            b_act = min(128, max(int(distill_state.act_x.shape[0]), 1))
 
             def _one_lt_grad_step(inp: list[torch.Tensor]) -> list[torch.Tensor]:
                 xa, ha, ca, wa = inp[0], inp[1], inp[2], inp[3]
@@ -1277,8 +2241,13 @@ def step_ossp_distilled_lightning(
 
                 distill_state.opt.zero_grad(set_to_none=False)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(distill_state.net.parameters(), 2.0)
-                distill_state.opt.step()
+                grads_lt = [p.grad for p in distill_state.net.parameters() if p.grad is not None]
+                if grads_lt:
+                    norms_lt = torch._foreach_norm(grads_lt)
+                    tot_norm_lt = torch.linalg.vector_norm(torch.stack(norms_lt))
+                    clip_coef_lt = torch.clamp(2.0 / (tot_norm_lt + 1.0e-6), max=1.0)
+                    torch._foreach_mul_(grads_lt, clip_coef_lt)
+                step_optimizer_zero_sync(distill_state.opt)
                 return [loss.detach()]
 
             with torch.enable_grad():
@@ -1291,18 +2260,20 @@ def step_ossp_distilled_lightning(
                         distill_state.all_ccd.index_select(0, idx_a),
                         distill_state.all_valid.index_select(0, idx_a),
                     ]
-                    if has_act_batch:
-                        idx_p = torch.randint(0, distill_state.act_size, (b_act,), device=dev)
-                        step_in.extend([
-                            distill_state.act_x.index_select(0, idx_p),
-                            distill_state.act_y.index_select(0, idx_p),
-                            distill_state.act_fcg.index_select(0, idx_p),
-                            distill_state.act_valid.index_select(0, idx_p),
-                            distill_state.act_ccd.index_select(0, idx_p),
-                        ])
+                    idx_p, wp_p = _sample_active_lightning_indices(distill_state, b_act, dev)
+                    assert distill_state.act_ccd is not None
+                    step_in.extend([
+                        distill_state.act_x.index_select(0, idx_p),
+                        distill_state.act_y.index_select(0, idx_p),
+                        distill_state.act_fcg.index_select(0, idx_p),
+                        wp_p,
+                        distill_state.act_ccd.index_select(0, idx_p),
+                    ])
                     if use_cg_lt:
-                        g_key = ("lt_ml_train", id(distill_state.net), b_all, b_act if has_act_batch else 0)
-                        loss_out = run_cuda_graph_train_step(g_key, step_in, _one_lt_grad_step, warmup_calls=3)
+                        g_key = ("lt_ml_train", get_obj_cuda_graph_uid(distill_state.net), b_all, b_act)
+                        loss_out = run_cuda_graph_train_step(
+                            g_key, step_in, _one_lt_grad_step, warmup_calls=0, optimizer=distill_state.opt,
+                        )
                     else:
                         loss_out = _one_lt_grad_step(step_in)
                     distill_state.grad_updates += 1
@@ -1314,15 +2285,138 @@ def step_ossp_distilled_lightning(
                     distill_state.ema_loss_valid_gpu.copy_(torch.maximum(distill_state.ema_loss_valid_gpu, is_fin))
 
     # 6. Predict student cells via Hurdle MLP (with physical zero-cloud gate & subgrid precip weighting)
-    flash_tot_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
-    flash_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
-    f_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
-    ccd_km_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
-
     if int(s_idx.numel()) > 0:
         with torch.no_grad():
             distill_state.net.eval()
             use_contig_lt = bool(has_pool) or (n_t * 4 < nc)
+            is_dist_lt = (
+                hasattr(torch, "distributed")
+                and torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+            )
+            if (
+                can_use_cuda_graph(dev)
+                and has_pool
+                and use_contig_lt
+                and (not is_dist_lt)
+            ):
+                if distill_state.ema_tea_fl_gpu is None:
+                    distill_state.ema_tea_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+                    distill_state.ema_stu_fl_gpu = torch.zeros((), device=dev, dtype=torch.float32)
+                assert distill_state.ema_stu_fl_gpu is not None
+                has_seen_storm_t = _has_seen_storm(distill_state, dtype)
+                is_post_wup = distill_state.grad_updates >= 20
+                alpha_base_val = (
+                    min(max(1.0 / float(max(distill_state.steps_seen - 8, 1)), 2.5e-4), 0.20)
+                    if is_post_wup
+                    else 0.0
+                )
+                alpha_base_t = torch.tensor(alpha_base_val, device=dev, dtype=torch.float32)
+                warmup_alpha_val = (
+                    min(max(float(distill_state.grad_updates - 19) / 40.0, 0.0), 1.0)
+                    if is_post_wup
+                    else 0.0
+                )
+                warmup_alpha_t = torch.tensor(warmup_alpha_val, device=dev, dtype=dtype)
+                area_w = area_cell.to(device=dev, dtype=dtype)
+
+                def _ossp_stu_lt_cg_body(inp: list[torch.Tensor]) -> list[torch.Tensor]:
+                    (
+                        feats_i, gate_i, rain_i, snow_i, t_idx_i,
+                        fl_t_i, mat_i, area_w_i, storm_i, alpha_b_i, warmup_a_i,
+                    ) = inp
+                    out_s = distill_state.net(feats_i)
+                    prec_s = torch.clamp(rain_i + snow_i, min=0.0)
+                    p_strike = torch.sigmoid(out_s[:, 0])
+                    log_rate = torch.clamp(F.softplus(out_s[:, 1]), max=9.0)
+                    f_cg_s = torch.sigmoid(out_s[:, 2])
+                    ccd_s = 15.0 * torch.sigmoid(out_s[:, 3])
+                    raw_flash_s = storm_i * gate_i * p_strike * (LIGHTNING_FLASH_LOG_SCALE * torch.expm1(log_rate))
+                    mat_sum = torch.clamp(mat_i.sum(), min=1.0)
+                    tea_mean_cur = (fl_t_i * mat_i).sum() / mat_sum
+                    stu_raw_on_t = raw_flash_s[t_idx_i]
+                    stu_mean_cur = (stu_raw_on_t * mat_i).sum() / mat_sum
+                    has_mat = (mat_i.sum() > 0.5).to(torch.float32)
+                    alpha_m = alpha_b_i * has_mat
+                    distill_state.ema_tea_fl_gpu.mul_(1.0 - alpha_m).add_(alpha_m * tea_mean_cur)
+                    distill_state.ema_stu_fl_gpu.mul_(1.0 - alpha_m).add_(alpha_m * stu_mean_cur)
+                    gain_ready = (distill_state.ema_stu_fl_gpu > 1.0e-15).to(dtype)
+                    jensen_gain = torch.where(
+                        gain_ready > 0.5,
+                        torch.clamp(
+                            distill_state.ema_tea_fl_gpu / torch.clamp(distill_state.ema_stu_fl_gpu, min=1.0e-18),
+                            min=0.25,
+                            max=6.5,
+                        ),
+                        torch.ones((), device=dev, dtype=dtype),
+                    )
+                    jensen_gain_smooth = 1.0 + warmup_a_i * (jensen_gain - 1.0)
+                    flash_cell_s = raw_flash_s * warmup_a_i * jensen_gain_smooth
+                    cg_cell_s = flash_cell_s * f_cg_s
+
+                    if prec_s.shape[-2] != ny_out or prec_s.shape[-1] != nx_out:
+                        prec_s = F.interpolate(
+                            prec_s.unsqueeze(1), size=(ny_out, nx_out), mode="nearest"
+                        ).squeeze(1)
+                    prec_mean = prec_s.mean(dim=(-2, -1), keepdim=True)
+                    rel_w = torch.where(
+                        prec_mean > 1.0e-10,
+                        0.5 + 0.5 * (prec_s / torch.clamp(prec_mean, min=1.0e-10)),
+                        torch.ones_like(prec_s),
+                    )
+                    rel_w = rel_w / torch.clamp(rel_w.mean(dim=(-2, -1), keepdim=True), min=1.0e-6)
+
+                    ft_sub = flash_cell_s.view(-1, 1, 1) * rel_w
+                    fcg_sub = cg_cell_s.view(-1, 1, 1) * rel_w
+                    fc_sub = f_cg_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
+                    ck_sub = ccd_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
+
+                    ft_cell = ft_sub.reshape(nc, -1).mean(dim=-1)
+                    fc_cell = fcg_sub.reshape(nc, -1).mean(dim=-1)
+                    lnox_local_sub = LNOX_KG_N_PER_FLASH * ft_sub
+                    lnox_cell = lnox_local_sub.reshape(nc, -1).mean(dim=-1)
+                    area_sum = torch.clamp(area_w_i.sum(), min=1.0)
+                    lnox_global_mean = (lnox_cell * area_w_i).sum() / area_sum
+                    ndep_sub = (
+                        LNOX_LOCAL_DEP_FRAC * lnox_local_sub + (1.0 - LNOX_LOCAL_DEP_FRAC) * lnox_global_mean
+                    )
+                    ndep_cell = ndep_sub.reshape(nc, -1).mean(dim=-1)
+                    return [ft_sub, fcg_sub, fc_sub, ck_sub, ft_cell, fc_cell, ndep_sub, ndep_cell]
+
+                lt_cg_key = (
+                    "ossp_student_lightning",
+                    get_obj_cuda_graph_uid(distill_state.net),
+                    get_obj_cuda_graph_uid(distill_state),
+                    nc,
+                    int(t_idx.numel()),
+                    ny_out,
+                    nx_out,
+                    tuple(rain_3d.shape),
+                    dtype,
+                )
+                lt_cg_out = run_cuda_graph_cached(
+                    lt_cg_key,
+                    [feats_all, conv_gate, rain_3d, snow_3d, t_idx, fl_t, mature_f, area_w, has_seen_storm_t, alpha_base_t, warmup_alpha_t],
+                    _ossp_stu_lt_cg_body,
+                    warmup_calls=0,
+                    clone_outputs=False,
+                    pool_tag="ossp_student_lt",
+                )
+                distill_state.steps_seen += 1
+                return (
+                    LightningDiagnostics(
+                        flash_tot_sub=lt_cg_out[0],
+                        flash_cg_sub=lt_cg_out[1],
+                        f_cg_sub=lt_cg_out[2],
+                        cold_cloud_km_sub=lt_cg_out[3],
+                        flash_tot_cell=lt_cg_out[4],
+                        flash_cg_cell=lt_cg_out[5],
+                        n_dep_lnox_sub=lt_cg_out[6],
+                        n_dep_lnox_cell=lt_cg_out[7],
+                    ),
+                    explicit_state,
+                )
+
             if use_contig_lt:
                 out_s = distill_state.net(feats_all)
                 gate_s = conv_gate
@@ -1337,7 +2431,7 @@ def step_ossp_distilled_lightning(
             ccd_s = 15.0 * torch.sigmoid(out_s[:, 3])
             warmup_alpha = min(max(float(distill_state.grad_updates - 19) / 40.0, 0.0), 1.0)
             if distill_state.grad_updates >= 20:
-                has_seen_storm = (distill_state.act_valid[: distill_state.act_size].sum() >= 3.0).to(dtype)
+                has_seen_storm = _has_seen_storm(distill_state, dtype)
                 raw_flash_s = has_seen_storm * gate_s * p_strike * (LIGHTNING_FLASH_LOG_SCALE * torch.expm1(log_rate))
                 # Zero-sync GPU EMA Jensen moment-matching so heavy-tailed log1p training preserves E[student] == E[teacher]
                 if distill_state.ema_tea_fl_gpu is None:
@@ -1358,8 +2452,8 @@ def step_ossp_distilled_lightning(
                     )
                 stu_mean_cur = (stu_raw_on_t * mature_f).sum() / mat_sum
                 has_mat = (mature_f.sum() > 0.5).to(torch.float32)
-                # Smooth multi-day EMA (alpha = 0.002) after initial fast warmup
-                alpha_base = max(1.0 / float(max(distill_state.steps_seen - 8, 1)), 0.002)
+                # Smooth multi-day EMA (alpha = 2.5e-4) after initial fast warmup
+                alpha_base = max(1.0 / float(max(distill_state.steps_seen - 8, 1)), 2.5e-4)
                 alpha_m = min(alpha_base, 0.20) * has_mat
                 distill_state.ema_tea_fl_gpu.mul_(1.0 - alpha_m).add_(alpha_m * tea_mean_cur)
                 distill_state.ema_stu_fl_gpu.mul_(1.0 - alpha_m).add_(alpha_m * stu_mean_cur)
@@ -1398,10 +2492,19 @@ def step_ossp_distilled_lightning(
                 f_cg_sub = f_cg_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
                 ccd_km_sub = ccd_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous()
             else:
+                flash_tot_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+                flash_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+                f_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+                ccd_km_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
                 flash_tot_sub.index_copy_(0, s_idx, flash_cell_s.view(-1, 1, 1) * rel_w)
                 flash_cg_sub.index_copy_(0, s_idx, cg_cell_s.view(-1, 1, 1) * rel_w)
                 f_cg_sub.index_copy_(0, s_idx, f_cg_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous())
                 ccd_km_sub.index_copy_(0, s_idx, ccd_s.view(-1, 1, 1).expand(-1, ny_out, nx_out).contiguous())
+    else:
+        flash_tot_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+        flash_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+        f_cg_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
+        ccd_km_sub = torch.zeros((nc, ny_out, nx_out), device=dev, dtype=dtype)
 
     # 7. Insert exact 2 km teacher CRM fields onto t_idx only when NOT in shadow-coupled pool mode
     #    (in detached-dwell pool mode, student predictions cover all host cells seamlessly without 1-cell dots)

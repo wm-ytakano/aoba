@@ -39,16 +39,16 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Vertical decay exponent p [-] in Klemp (2011) smoothed terrain-following (STF) coordinates.",
     },
     "crm_nx": {
-        "ja": "各ホストセル内に埋め込む CRM の x 方向（東西）カラム数 [-]。8 で 32 km 幅（dx=4 km 時）。",
-        "en": "Embedded CRM column count along x [-] per host cell (8 cols × 4 km = 32 km curtain).",
+        "ja": "各ホストセル内に埋め込む CRM の x 方向（東西）カラム数 [-]（既定 24：dx=1250 m 時 30 km 幅）。",
+        "en": "Embedded CRM column count along x [-] per host cell (default 24; 30 km width at dx = 1250 m).",
     },
     "crm_ny": {
-        "ja": "埋め込み CRM の y 方向（南北）カラム数 [-]。1 で 2.5D カーテン（SP-CAM 標準）、>1 で 3D CRM。",
-        "en": "Embedded CRM column count along y [-] (1 = 2D curtain for fast climate runs; >1 = full 3D CRM).",
+        "ja": "埋め込み CRM の y 方向（南北）カラム数 [-]（既定 24：等方 24×24 3D CRM；1 で 2.5D カーテン）。",
+        "en": "Embedded CRM column count along y [-] (default 24 for isotropic 24x24 3D CRM; 1 = 2.5D curtain).",
     },
     "crm_dx": {
-        "ja": "埋め込み CRM の水平格子幅 [m]。4000 m で積雲対流コアを直接解像（積雲パラメタリゼーション不要）。",
-        "en": "Embedded CRM horizontal grid spacing [m] (4000 m explicitly resolves convective updrafts without cumulus schemes).",
+        "ja": "埋め込み CRM の水平格子幅 [m]（既定 1250.0 m：細格子・対流解像領域で積雲対流を直接解像）。",
+        "en": "Embedded CRM horizontal grid spacing [m] (default 1250.0 m explicitly resolves convective updrafts without cumulus schemes).",
     },
     "dt_host": {
         "ja": "ホスト大気・物理過程・SP 結合の時間刻み [s]。標準 720 s（12 分）。",
@@ -59,12 +59,20 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Minimum host RK3-HEVI dynamical substeps per dt_host [-] (auto-increased when required by CFL).",
     },
     "n_crm_dyn_substeps": {
-        "ja": "1 結合ステップあたりの埋め込み CRM 力学サブステップ数 [-]。12 で dt_crm = 60 s（dt_host=720 s 時）。",
-        "en": "Embedded CRM RK3-HEVI substeps per dt_host [-] (12 gives dt_crm = 60 s at dt_host = 720 s).",
+        "ja": "1 結合ステップあたりの埋め込み CRM 力学サブステップ数 [-]。既定 16（dt_host=720 s 時 dt_crm = 45 s）。",
+        "en": "Embedded CRM RK3-HEVI substeps per dt_host [-] (default 16 gives dt_crm = 45 s at dt_host = 720 s).",
     },
     "rad_stride": {
         "ja": "放射計算を呼び出すステップ間隔 [-]。5 で 1 時間ごと（dt_host=720 s 時）。",
         "en": "Radiation call interval in host steps [-] (5 = hourly radiative updates at dt_host = 720 s).",
+    },
+    "enable_fp16_fast_dynamics": {
+        "ja": "CRM およびホスト SCVT の高速音波・HEVI 陽的時間積分ピンポン状態配列に摂動形式 FP16（half）を使用し、各ステージ終端・Zalesak FCT 連続式を float32 で厳密再構成して DRAM 帯域を削減する高速化フラグ [-]（既定 true）。",
+        "en": "Enable perturbation-form FP16 (half) fast acoustic ping-pong state buffers in CRM and host SCVT solvers with exact float32 stage-end and Zalesak FCT mass continuity reconstruction [-] (default true).",
+    },
+    "chem_fct_stride": {
+        "ja": "受動的エアロゾル・化学トレーサー（ダスト・エアロゾル・オゾン・NOₓ）に対するホスト水平/鉛直 FCT 移流のサブサイクル間隔（ステップ数、≥1; 既定 2）。水物質 q_n/q_p/q_c/q_i および予報 CO₂ は設定に関わらず毎ステップ移流する。",
+        "en": "Host FCT transport subcycling stride [host steps] (>=1, default 2) for passive aerosol/chemical tracers (dust, aerosols, O₃, NOₓ); core moisture (q_n, q_p, q_c, q_i) and prognostic CO₂ always advect every step.",
     },
     "crm_col_chunk": {
         "ja": "CRM 計算時の GPU/CPU メモリ制御チャンク幅 [カラム数]。0（既定）で NVIDIA CUDA / Apple Silicon MPS の VRAM 容量に応じ最速・安全幅を自動選択し、正値で明示的な上限値を指定できる（計算精度には影響しない）。",
@@ -190,13 +198,21 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "Earth2014 読み込み時の間引きストライド [-]。2 で高速・省メモリに地形と粗さ σ_topo を抽出。",
         "en": "Subsampling stride [-] when reading Earth2014 grids to accelerate mesh initialization.",
     },
+    "use_soil_texture": {
+        "ja": "ISRIC SoilGrids v2.0 の 5 層鉱物土性（砂・粘土割合）を地理的境界条件として使用する（既定 true）。Cosby/Johansen/CLM5 ペドトランスファー則により土壌水理・熱伝導・裸地鉱物アルベド・ダスト放出へ結合。false や非地球／理想化地形では一様ロームにフォールバック。",
+        "en": "Use ISRIC SoilGrids v2.0 5-layer mineral soil texture (% sand / % clay) as a geographic boundary condition (default true), coupled via Cosby/Johansen/CLM5 pedotransfer laws into soil hydraulics, thermodynamics, bare-soil mineral albedo, and dust mobilization. Falls back to uniform medium loam when false or on non-Earth/idealized geometry.",
+    },
+    "soil_texture_dir": {
+        "ja": "ISRIC SoilGrids v2.0 土性データ（5 層 Zarr v3 キャッシュ）を格納・自動ダウンロードするディレクトリパス。",
+        "en": "Local directory caching/auto-downloading ISRIC SoilGrids v2.0 5-layer soil-texture Zarr v3 data.",
+    },
     "enable_superparam": {
         "ja": "埋め込み CRM による超パラメタリゼーション (SP) の有効化。false にすると単独の全球雲解像モデルモードになる。",
         "en": "Enable embedded-CRM superparameterization (SP). False switches AOBA into standalone global CRM mode.",
     },
     "crm_sfc_tiles": {
-        "ja": "大規模ドメイン CRM（例：crm_nx=32〜128）使用時の 1 セルあたり独立陸面・海氷タイル数 [-]（既定 8）。0 は CRM サブカラムと 1:1 結合。8 等を指定すると連続ブロック単位で結合し、陸面計算量とメモリを抑えつつパッチ不均一性を維持する。",
-        "en": "Number of independent MAML land/sea-ice surface tiles per host cell [-] for multi-column CRMs (default 8; 0 couples 1:1 with crm_ny*crm_nx). Tiling groups contiguous CRM blocks to keep land cost bounded while preserving patch heterogeneity.",
+        "ja": "大規模 3D/2D CRM 使用時の 1 セルあたり独立陸面・海氷タイル数 [-]（既定 4：24×24 3D CRM に対する 2×2 正方タイル）。0 は CRM サブカラムと 1:1 結合。",
+        "en": "Number of independent MAML land/sea-ice surface tiles per host cell [-] for multi-column CRMs (default 4 = 2x2 square tiles for 24x24 3D CRM; 0 couples 1:1 with crm_ny*crm_nx).",
     },
     "enable_2d_crm_cmt": {
         "ja": "2D カーテン CRM（crm_ny = 1）におけるドメイン平均対流運動量輸送 (CMT) の有効化（既定 false）。false のときは異方性 2D 非静水圧・回転結合による過大な反勾配運動量輸送を抑制し、MYNN 境界層抵抗・渦擾乱・CRM 上端重力波フラックスはそのまま維持する（3D CRM では常に有効）。",
@@ -227,8 +243,8 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Enable pre-update (prequential) shadow evaluation of OSSP CRM and radiation students on active teacher columns (default true). Evaluates each student strictly before online gradient updates to log physical-vs-surrogate divergence for both Host Atmosphere coupling (theta_m, q_n, cloud, winds, precipitation, OLR, ASR, Q_rad) and Land Surface tile coupling (lowest-layer theta_m0, q_v0, wind speed, tile precipitation, downward SW/PAR/LW) to distill_shadow.csv without affecting model state or training.",
     },
     "crm_distill_stride": {
-        "ja": "OSSP の教師列ストライド [-]。毎ステップ全球の 1/stride の列（既定 64）のみ本物 2D/3D CRM を実行する。大きいほど高速。",
-        "en": "Teacher sampling stride [-] for OSSP (1 in `stride` columns executes the genuine 2D/3D CRM per step; default 64). Larger values increase speedup.",
+        "ja": "OSSP の教師列ストライド [-]。毎ステップ全球の 1/stride の列のみ本物 2D/3D CRM を実行する（既定 5121：Glevel-6 で N_pool=8 教師、低 Glevel では N_pool=8 へ自動スケール）。大きいほど高速。",
+        "en": "Teacher sampling stride [-] for OSSP (1 in `stride` columns executes the genuine 2D/3D CRM per step; default 5121 gives N_pool=8 at glevel=6 and auto-scales at lower glevels). Larger values increase speedup.",
     },
     "crm_distill_warmup_steps": {
         "ja": "OSSP の初期ウォームアップステップ数 [-]。この期間中は本物 CRM でリプレイバッファを充填し代理モデルを初期学習する（既定 24）。",
@@ -279,8 +295,8 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Number of vertical depth layers [-] in the 3D OGCM (default 64 layers spanning 2 m top to 6000 m abyss).",
     },
     "ocean_stride": {
-        "ja": "3D OGCM 力学・トレーサー更新の非同期結合間隔 [大気ステップ数]（既定 4。1＝毎ステップ、2〜5 で大気→海洋フラックスを厳密時間平均して dt_ocn = dt_host × ocean_stride で更新し海洋コストを 1/ocean_stride に削減）。",
-        "en": "Conservative asynchronous 3D OGCM coupling interval [host steps] (default 4; 1 runs every step, values 2-5 strictly time-average atmosphere-to-ocean heat/water/salt/momentum fluxes and advance the 3D OGCM with dt_ocn = dt_host * ocean_stride).",
+        "ja": "3D OGCM 力学・トレーサー更新の非同期結合間隔 [大気ステップ数]（既定 6：dt_ocn = 4320 s・1 日 20 ステップ。1＝毎ステップ、>1 で大気→海洋フラックスを厳密時間平均して更新し海洋コストを 1/ocean_stride に削減）。",
+        "en": "Conservative asynchronous 3D OGCM coupling interval [host steps] (default 6 -> dt_ocn = 4320 s = 20 ocean steps/day; 1 runs every step, >1 strictly time-averages atmosphere-to-ocean heat/water/salt/momentum fluxes and advances the 3D OGCM with dt_ocn = dt_host * ocean_stride).",
     },
     "ocean_bgc_stride": {
         "ja": "3D 海洋生物地球化学 (FlexPFT BGC) の厳密 z* 保存サブステップ間隔 [OGCM ステップ数]（既定 2。1＝毎 OGCM ステップ、2 で連続 2 OGCM ステップの体積輸送・鉛直拡散・PAR を厳密時間平均し初期層厚 h*_old から dt_bgc = 2×dt_ocn で一括更新して BGC 計算量を半減）。",
@@ -961,8 +977,8 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Cloud liquid mixing-ratio threshold q_c0 [kg kg⁻¹] for 1M autoconversion (1e-3).",
     },
     "qi_aggreg_thresh": {
-        "ja": "雲氷が雪へ凝集変換を開始する閾値混合比 q_i0 [kg kg⁻¹]（1.4×10⁻⁵）。",
-        "en": "Cloud ice mixing-ratio threshold q_i0 [kg kg⁻¹] for ice-to-snow aggregation (1.4e-5).",
+        "ja": "雲氷が雪へ凝集変換を開始する閾値混合比 q_i0 [kg kg⁻¹]（8.0×10⁻⁶）。",
+        "en": "Cloud ice mixing-ratio threshold q_i0 [kg kg⁻¹] for ice-to-snow aggregation (8.0e-6).",
     },
     "rate_autoconv": {
         "ja": "1M スキームの雲水自動変換時定数逆数 α_auto [s⁻¹]（1×10⁻³）。",
@@ -1170,7 +1186,7 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     # =========================================================================
     # [aerosols] (10)
     # =========================================================================
-    "seasalt_c0": {"ja": "砕波海塩エアロゾル放出フラックス基準係数 [kg m⁻² s⁻¹ (m s⁻¹)⁻³·⁴¹]（2.5×10⁻¹³）。", "en": "Sea-spray salt mass flux prefactor [kg m⁻² s⁻¹ (m s⁻¹)^-3.41] (2.5e-13)."},
+    "seasalt_c0": {"ja": "砕波海塩エアロゾル放出フラックス基準係数 [kg m⁻² s⁻¹ (m s⁻¹)⁻³·⁴¹]（1.9×10⁻¹³）。", "en": "Sea-spray salt mass flux prefactor [kg m⁻² s⁻¹ (m s⁻¹)^-3.41] (1.9e-13)."},
     "dms_to_so4_yield": {"ja": "海洋 DMS 酸化から非海塩硫酸塩 (nss-SO₄) へのモル変換収率 [-]（0.45）。", "en": "Molar conversion yield [-] (0.45) from marine DMS oxidation to nss-sulfate aerosol."},
     "mee_ss_550": {"ja": "乾燥海塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（1350.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (1350.0) for sea-salt aerosol."},
     "mee_so4_550": {"ja": "乾燥硫酸塩エアロゾルの 550 nm 質量消散効率 [m² kg⁻¹]（3800.0）。", "en": "Dry 550 nm mass extinction efficiency [m² kg⁻¹] (3800.0) for sulfate aerosol."},
@@ -1256,7 +1272,25 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "diff_ratio_hdo": {"ja": "軽水 H₂¹⁶O に対する HDO の空気中分子拡散係数比 D/D' [-]（1.0251）。", "en": "Molecular diffusivity ratio D(H₂¹⁶O)/D(HDO) [-] (1.0251) in air."},
 
     # =========================================================================
-    # [ossp] (1)
+    # [ossp] (3)
     # =========================================================================
     "crm_distill_closure_version": {"ja": "OSSP CRM 学習チェックポイント互換性を管理するクロージャ仕様バージョン番号 [-]。", "en": "Closure specification version integer [-] ensuring OSSP checkpoint semantic compatibility."},
+    "enable_async_teacher_crm": {"ja": "ウォームアップ後に OSSP 教師 3D CRM 積分を専用 CUDA ストリーム上へ分離し、ホスト Student 推論・陸面・海洋と並列パイプライン実行する [-]（既定 true）。", "en": "Run post-warmup OSSP 3D Teacher CRM integration asynchronously on a dedicated CUDA stream overlapped with Student inference, surface, and ocean steps [-] (default true)."},
+    "async_teacher_stride": {"ja": "ウォームアップ後の OSSP シャドウ教師 3D CRM 実行間隔（ホストステップ数、≥1; 既定 2）。", "en": "Host step interval (>=1, default 2) between post-warmup OSSP shadow 3D Teacher CRM updates."},
+
+    # =========================================================================
+    # [socioecon] (12)
+    # =========================================================================
+    "enable_socioecon": {"ja": "内生社会経済・人口動態・ローカル Gemma 国家代表ボット結合 (HESM) の有効化。false で従来の濃度/外力駆動モードとビット完全一致。", "en": "Enable endogenous socioeconomics, demographics, and local-Gemma national governance coupling (HESM); false preserves bit-exact baseline behavior."},
+    "socioecon_n_nations": {"ja": "陸域 SCVT セルを人口・地形重み付き球面測地 k-means 法で分割する連続国家ブロック数 K [-] (1〜32)。", "en": "Number of contiguous nation blocks K [-] (1–32) partitioned across land SCVT cells via weighted geodesic spherical k-means."},
+    "socioecon_init_mode": {"ja": "地図不要な社会経済初期分布モード: 'historical_1850' (環境収容力比例＋1850年全球マクロ統計基準化・地球堆積盆地埋蔵量) / 'emergent_niche' (気候・地形ニッチのみからの創発初期化)。", "en": "Socioeconomic initialization mode: 'historical_1850' (suitability-weighted, scaled to 1850 global totals with Earth geological basins) or 'emergent_niche' (purely emergent niche density)."},
+    "governance_mode": {"ja": "国家政策決定バックエンド: 'heuristic' (決定論的ルールベース政策) / 'local_gemma' (オフライン量子化 Gemma JSON・ツール呼出推論＋失敗時決定論フォールバック)。", "en": "National governance policy backend: 'heuristic' (deterministic rule-based policy) or 'local_gemma' (offline local Gemma JSON/tool inference with deterministic fallback)."},
+    "domestic_period_yr": {"ja": "各国代表ボットが国内経済・インフレ・健康・水・電源・災害指標を見て国内政策レバーを更新する周期 [yr] (標準 1 年)。", "en": "Cadence [yr] (default 1) at which national representative bots update domestic fiscal, trade, welfare, power, and land-use policy levers."},
+    "cop_period_yr": {"ja": "完全オンデマンド方式（いずれかの国が call_international_summit を呼んだ時のみ開催）における、単独小国による連続招集の最小クールダウン間隔 [yr] (既定 4 年；複数国または大国要請時は即開催)。", "en": "Minimum cooldown interval [yr] (default 4) for repeated single-minor-caller summit requests; summits are strictly on-demand via `call_international_summit` and never convened on a fixed calendar."},
+    "cop_max_rounds": {"ja": "1 回の国際サミットにおける最大交渉ラウンド数 [-] (2〜8、既定 4)。連続ラウンド間で合意案が収束した場合は早期終了し SYPD を維持する。", "en": "Maximum negotiation rounds per multilateral summit [-] (2–8, default 4). Terminates early when proposals stabilize between consecutive rounds to preserve SYPD."},
+    "power_weights": {"ja": "国際交渉発言力 W_b の算出重み (人口比 ω_P, GDP 比 ω_Y, エネルギー消費比 ω_E) [-]。", "en": "Dimensionless weights (population ω_P, GDP ω_Y, energy consumption ω_E) [-] defining national bargaining power W_b."},
+    "socioecon_recluster_period_yr": {"ja": "長周期で国境を再分割する間隔 [yr]。0 (既定) で初期国境を固定し、境界振動を防ぐ。", "en": "Optional long-period nation border re-clustering interval [yr]; 0 (default) keeps initial boundaries fixed to prevent border oscillation."},
+    "gemma_model_path": {"ja": "ローカル Gemma 重み指定 (空欄で無認証の unsloth/gemma-4-E4B-it を自動キャッシュ＋不要な画像/音声タワーを解放した PyTorch CUDA/MPS/CPU 推論；ローカルディレクトリ・GGUF・'ollama:<tag>' も指定可)。", "en": "Local Gemma weights specifier: empty auto-caches unsloth/gemma-4-E4B-it (pruning unused vision/audio towers on CPU before GPU transfer), or accepts a local dir, GGUF file, or 'ollama:<tag>'."},
+    "gemma_seed": {"ja": "国家代表ボットのサンプリング・選挙交代乱数を再現可能にする固定シード [-] (既定 42)。", "en": "Fixed PRNG and local LLM sampling seed [-] (default 42) ensuring reproducible governance decisions and electoral transitions."},
+    "gemma_temperature": {"ja": "ローカル Gemma 推論のシード固定サンプリング温度 [-] (既定 0.35；0.0 で貪欲決定論出力)。国際秩序の確率的創発を可能にする。", "en": "Seeded local Gemma sampling temperature [-] (default 0.35; 0.0 for greedy decoding), enabling stochastic divergence of diplomatic regimes."},
 }

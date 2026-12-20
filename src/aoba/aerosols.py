@@ -30,11 +30,16 @@ from dataclasses import dataclass
 import torch
 
 from aoba import constants as C
-from aoba.kernels import dispatch_natural_aerosol_4sp_metal, get_active_gpu_backend
+from aoba.kernels import (
+    can_use_elem_metal,
+    dispatch_aerosol_bc_aging_arg00_ccn_metal,
+    dispatch_natural_aerosol_4sp_metal,
+    get_active_gpu_backend,
+)
 from aoba.surface import SURF_OCEAN
 
 # Sea-salt emission & removal (Jaeglé et al., 2011, Eq. 4)
-SEASALT_C0: float = 5.0e-13        # Base mass flux prefactor [kg m^-2 s^-1 (m/s)^-3.41] (~8000 Tg/yr global)
+SEASALT_C0: float = 1.9e-13        # Base mass flux prefactor [kg m^-2 s^-1 (m/s)^-3.41] at synoptic-resolving <=120 km grid
 SEASALT_V_SETTLE: float = 0.004    # Effective gravitational settling speed [m s^-1]
 SEASALT_V_DRY: float = 0.005       # Surface dry deposition velocity [m s^-1]
 SEASALT_WET_SCAV: float = 0.45     # Below-cloud wet scavenging [m^2 kg^-1] (Croft et al., 2010; matches dust.py)
@@ -425,10 +430,17 @@ def compute_seasalt_and_dms_emissions(
     chl_sfc_mg_m3: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute map-free sea-salt (Jaeglé et al., 2011) & marine DMS->SO4 (Kloster et al., 2006) fluxes."""
+    import math as _math
+
     is_ocn = (surf_type == SURF_OCEAN).to(sst_k.dtype)
     open_ocn = is_ocn * (1.0 - torch.clamp(f_seaice, 0.0, 1.0))
     tc = torch.clamp(sst_k - 273.15, min=-2.0, max=35.0)
-    u_safe = torch.clamp(torch.hypot(u10_ms, torch.full_like(u10_ms, 1.2)), min=0.0, max=40.0)
+    # Resolution-aware unresolved synoptic wind gustiness for sea-salt (Ridley et al., 2012, ACP, 12, 8185)
+    n_c = int(sst_k.numel()) if sst_k.ndim == 1 else 0
+    dx_host_km = _math.sqrt(4.0 * _math.pi * (6371.0 ** 2) / float(n_c)) if n_c >= 162 else 112.0
+    u_gust_syn = _math.sqrt(1.44 + (3.6 * _math.log1p(max(dx_host_km - 120.0, 0.0) / 120.0)) ** 2)
+    u_safe = torch.clamp(torch.hypot(u10_ms, torch.full_like(u10_ms, u_gust_syn)), min=0.0, max=40.0)
+    u_dms = torch.clamp(torch.hypot(u10_ms, torch.full_like(u10_ms, 1.2)), min=0.0, max=40.0)
 
     # 1. Jaeglé et al. (2011, Eq. 4) SST-dependent sea-salt source [kg m^-2 s^-1]
     f_sst = torch.clamp(0.3 + tc * (0.1 + tc * (-0.0076 + 0.00021 * tc)), min=0.1, max=4.0)
@@ -444,7 +456,7 @@ def compute_seasalt_and_dms_emissions(
         dms_nm = 2.0 + 1.5 * torch.exp(-((tc - 10.0) / 12.0) ** 2) + dms_cold
 
     sc_dms = DMS_SC_A + tc * (DMS_SC_B + tc * (DMS_SC_C + tc * (DMS_SC_D + tc * DMS_SC_E)))
-    kw_dms = DMS_KW_COEFF * (u_safe * u_safe) * torch.sqrt(660.0 / torch.clamp(sc_dms, min=50.0))
+    kw_dms = DMS_KW_COEFF * (u_dms * u_dms) * torch.sqrt(660.0 / torch.clamp(sc_dms, min=50.0))
     # DMS_w [umol m^-3] * 1e-6 [mol/umol] * kw [m/s] * yield * M_SO4 [kg/mol] -> [kg SO4 m^-2 s^-1]
     emis_so4 = open_ocn * (dms_nm * 1.0e-6) * kw_dms * DMS_TO_SO4_YIELD * M_SO4_KG_MOL
     return emis_ss, emis_so4
@@ -605,9 +617,17 @@ def step_natural_aerosols_column(
 
     if getattr(aero, "f_bc_phil", None) is None:
         aero.f_bc_phil = torch.zeros_like(aero.q_bc)
+    assert aero.f_bc_phil is not None
     q_bc_pre = torch.clamp(aero.q_bc, min=0.0)
     mass_c_pre = torch.clamp(rho_d * dz_c, min=0.0)
-    bc_col_before = (mass_c_pre * q_bc_pre).sum(dim=0)
+    use_fused_bc_arg00 = (
+        can_use_elem_metal(rho_d)
+        and can_use_elem_metal(q_bc_pre)
+        and rho_d.ndim == 2
+        and get_active_gpu_backend(aero.q_ss.device) in ("mps", "cuda")
+        and not aero.q_ss.requires_grad
+    )
+    bc_col_before = None if use_fused_bc_arg00 else (mass_c_pre * q_bc_pre).sum(dim=0)
     u_st = (
         torch.clamp(u_star_cell, min=0.05)
         if u_star_cell is not None
@@ -678,9 +698,43 @@ def step_natural_aerosols_column(
             aero.aod_bc = MEE_BC_550 * (mass_c * aero.q_bc).sum(dim=0)
             aero.aod_oc = MEE_OC_550 * (mass_c * aero.q_oc).sum(dim=0)
 
-    # Prognostic hydrophobic -> hydrophilic BC aging (tau ~ 1.5 d) diluted by fresh surface + plume emissions
+    # Prognostic hydrophobic -> hydrophilic BC aging (tau ~ 1.5 d), BC deposition, & ARG00 CCN activation
     import math as _math
 
+    alpha_age_bc = float(-_math.expm1(-min(max(float(dt) / BC_AGE_TAU_S, 0.0), 20.0)))
+    aero.emis_ss_kgm2s = emis_ss
+    aero.emis_so4_kgm2s = emis_so4
+
+    if use_fused_bc_arg00:
+        f_phil_out, ccn_3d_eff, ccn_0_eff, inp_bc_out, dep_bc_out = dispatch_aerosol_bc_aging_arg00_ccn_metal(
+            rho_d=rho_d,
+            dz_c=dz_c,
+            q_ss=aero.q_ss,
+            q_so4=aero.q_so4,
+            q_bc=aero.q_bc,
+            q_oc=aero.q_oc,
+            q_bc_pre=q_bc_pre,
+            f_bc_phil=aero.f_bc_phil,
+            emis_bc=emis_bc,
+            emis_bc_fire=emis_bc_fire,
+            plume_top_m=plume_top_m,
+            dt=float(dt),
+            alpha_age_bc=alpha_age_bc,
+            bc_fire_phil_init=float(BC_FIRE_PHIL_INIT),
+            bc_anthro_phil_init=float(BC_ANTHRO_PHIL_INIT),
+            q_dust_3d=q_dust_3d,
+            temp_3d=temp_3d,
+            pres_3d=pres_3d,
+            w_eff=w_eff,
+        )
+        aero.f_bc_phil = f_phil_out
+        aero.dep_bc_kgm2s = dep_bc_out
+        aero.ccn_aero_3d_m3 = ccn_3d_eff
+        aero.ccn_aero_m3 = ccn_0_eff
+        aero.inp_bc_3d = inp_bc_out
+        return
+
+    assert bc_col_before is not None
     nz_a = int(rho_d.shape[0])
     z_top_l = torch.cumsum(dz_c, dim=0)
     z_bot_l = z_top_l - dz_c
@@ -715,11 +769,8 @@ def step_natural_aerosols_column(
         f_phil_num / torch.clamp(q_bc_tot_src, min=1.0e-20),
         torch.zeros_like(q_bc_pre),
     )
-    alpha_age_bc = float(-_math.expm1(-min(max(float(dt) / BC_AGE_TAU_S, 0.0), 20.0)))
     aero.f_bc_phil = torch.clamp(f_bc_dil + alpha_age_bc * (1.0 - f_bc_dil), 0.0, 1.0)
 
-    aero.emis_ss_kgm2s = emis_ss
-    aero.emis_so4_kgm2s = emis_so4
     # Exact column-conserved BC wet+dry deposition flux [kg BC m^-2 s^-1] for snow/sea-ice darkening
     bc_col_after = (mass_c_pre * torch.clamp(aero.q_bc, min=0.0)).sum(dim=0)
     aero.dep_bc_kgm2s = torch.clamp((bc_col_before + float(dt) * emis_bc - bc_col_after) / max(float(dt), 1.0), min=0.0)

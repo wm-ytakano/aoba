@@ -23,6 +23,8 @@ if sys.platform == "darwin":
     # Apple7 Metal buffer zeroing/corruption. Cap below 1.0 before MPS allocator init.
     os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.95")
     os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.70")
+else:
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 _SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC_DIR not in sys.path:
@@ -206,10 +208,16 @@ def _restore_surface(
         )
     if "f_org_soil" not in payload or getattr(sfc_target, "f_org_soil", None) is None:
         sfc_target.f_org_soil = torch.zeros_like(sfc_target.t_soil)
-    # Clamp restored soil ice to available pore space
+    # Clamp restored soil ice to available pore space (respecting local soil texture when attached)
     from aoba.surface import SOIL_POROSITY
 
-    w_ice_cap = torch.clamp(SOIL_POROSITY - sfc_target.w_liq_soil, min=0.0)
+    if getattr(sfc_target, "soil_sand", None) is not None and getattr(sfc_target, "soil_clay", None) is not None:
+        from aoba.soil_texture import pedotransfer_mineral_properties
+
+        _por_cap, _, _, _, _, _ = pedotransfer_mineral_properties(sfc_target.soil_sand, sfc_target.soil_clay)
+    else:
+        _por_cap = SOIL_POROSITY
+    w_ice_cap = torch.clamp(_por_cap - sfc_target.w_liq_soil, min=0.0)
     sfc_target.w_ice_soil = torch.clamp(sfc_target.w_ice_soil, min=0.0).minimum(w_ice_cap)
     # Backward-compatible warm-start for evergreen/deciduous leaf-habit & leaf-angle fields
     bio_payload = payload.get("bio", {}) or {}
@@ -442,6 +450,9 @@ def _opt_state_load_device(opt: torch.optim.Optimizer | None, ck_opt: dict[str, 
 
 def _save_restart_atomic(model: AOBAState, path: Path, *, extra: dict[str, Any] | None = None) -> None:
     """Save complete prognostic `AOBAState` (including subgrid `sfc_sub`) via atomic temp file + rename."""
+    from aoba.coupled_model import harvest_pending_async_teacher
+
+    harvest_pending_async_teacher(model)
     bad = _inspect_nonfinite_state(model)
     if bad:
         date_s = model.calendar.date_at(model.sim_time_sec).iso_datetime
@@ -533,6 +544,14 @@ def _save_restart_atomic(model: AOBAState, path: Path, *, extra: dict[str, Any] 
                     if getattr(model.lightning_distill, "ema_stu_fl_gpu", None) is not None
                     else 0.0
                 ),
+                **{
+                    _ak: (
+                        getattr(model.lightning_distill, _ak).detach().cpu()
+                        if getattr(model.lightning_distill, _ak, None) is not None
+                        else None
+                    )
+                    for _ak in ("act_x", "act_y", "act_fcg", "act_valid", "act_ccd", "act_ptr_gpu", "act_size_gpu")
+                },
             }
             if getattr(model, "lightning_distill", None) is not None
             else None
@@ -623,6 +642,22 @@ def _save_restart_atomic(model: AOBAState, path: Path, *, extra: dict[str, Any] 
         "water_isotopes": _pub_dict_cpu(model.water_isotopes) if getattr(model, "water_isotopes", None) is not None else None,
         "ocean_waves": _pub_dict_cpu(model.ocean_waves) if getattr(model, "ocean_waves", None) is not None else None,
         "maml_land": _pub_dict_cpu(model.maml_land) if getattr(model, "maml_land", None) is not None else None,
+        "socioecon": (
+            _tensor_tree_to_cpu({
+                k: (
+                    _pub_dict_cpu(v)
+                    if k in ("levers", "prev_levers", "accum") and v is not None
+                    else (
+                        {gk: gv for gk, gv in v.items() if gk != "_cached_gov_cb"}
+                        if k == "governance_meta" and isinstance(v, dict)
+                        else v
+                    )
+                )
+                for k, v in model.socioecon.__dict__.items()
+            })
+            if getattr(model, "socioecon", None) is not None
+            else None
+        ),
         "clim": _pub_dict_cpu(model.clim),
         "clim_sub": _pub_dict_cpu(model.clim_sub) if model.clim_sub is not None else None,
         "icesheet": _pub_dict_cpu(model.icesheet) if model.icesheet is not None else None,
@@ -2028,6 +2063,11 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
                 model.lightning_distill.ema_tea_fl_gpu.fill_(float(ck_ld.get("ema_tea_fl", 0.0)))
             if "ema_stu_fl" in ck_ld and model.lightning_distill.ema_stu_fl_gpu is not None:
                 model.lightning_distill.ema_stu_fl_gpu.fill_(float(ck_ld.get("ema_stu_fl", 0.0)))
+            for _ak in ("act_x", "act_y", "act_fcg", "act_valid", "act_ccd", "act_ptr_gpu", "act_size_gpu"):
+                _av = ck_ld.get(_ak)
+                _cur_a = getattr(model.lightning_distill, _ak, None)
+                if isinstance(_av, torch.Tensor) and isinstance(_cur_a, torch.Tensor) and tuple(_av.shape) == tuple(_cur_a.shape):
+                    _cur_a.copy_(_av.to(device=device, dtype=_cur_a.dtype))
 
     # 8. Land carbon & nitrogen pools (supports both cell-level and subgrid pools)
     if ckpt.get("land_carbon") is not None and model.land_carbon is not None:
@@ -2429,6 +2469,29 @@ def _load_restart_into_model(model: AOBAState, path: Path, device: torch.device)
     if ckpt.get("mesh_dynamic") is not None and not needs_hremap:
         for k, v in ckpt["mesh_dynamic"].items():
             setattr(model.mesh, k, v.to(device=device))
+    if ckpt.get("socioecon") is not None and getattr(model, "socioecon", None) is not None and not needs_hremap:
+        ck_se = ckpt["socioecon"]
+        se = model.socioecon
+        for sk, sv in ck_se.items():
+            if not hasattr(se, sk):
+                continue
+            if sk in ("levers", "prev_levers") and isinstance(sv, dict):
+                tgt = getattr(se, sk)
+                for lk, lv in sv.items():
+                    if hasattr(tgt, lk):
+                        setattr(tgt, lk, lv.copy() if isinstance(lv, np.ndarray) else lv)
+            elif sk == "accum" and isinstance(sv, dict) and se.accum is not None:
+                for ak, av in sv.items():
+                    if hasattr(se.accum, ak):
+                        setattr(se.accum, ak, av.to(device=device) if isinstance(av, torch.Tensor) else av)
+            elif isinstance(sv, torch.Tensor):
+                setattr(se, sk, sv.to(device=device))
+            elif sk == "governance_meta" and isinstance(sv, dict):
+                se.governance_meta = {gk: gv for gk, gv in sv.items() if gk != "_cached_gov_cb"}
+            elif isinstance(sv, np.ndarray):
+                setattr(se, sk, sv.copy())
+            else:
+                setattr(se, sk, sv)
     if needs_vremap and (
         getattr(model, "crm_distill", None) is not None or getattr(model, "rad_distill", None) is not None
     ):
@@ -3046,6 +3109,8 @@ def _build_monthly_mean_xarray(
         "t_sfc_sub_std": "K", "lai_sub_std": "m2 m-2", "lai_sub_max": "m2 m-2",
         "flash_tot_rate": "fl m-2 s-1", "flash_cg_rate": "fl m-2 s-1",
         "sprite_rate": "sprites m-2 s-1", "elves_rate": "elves m-2 s-1", "nlc_frac": "1",
+        "population": "persons", "gdp": "TUSD_2015 yr-1", "bargaining_power_w": "1",
+        "tfp_climate_level_mult": "1", "capital_disaster_depr": "yr-1",
     }
     long_names = {
         "d18o_precip_permil": "Precipitation d18O, precipitation-weighted over the output samples only (plain mean where P < 0.05 mm/day)",
@@ -3129,6 +3194,17 @@ def _build_monthly_mean_xarray(
                 if name in sums:
                     arr = (sums[name] * inv).detach().cpu().numpy()[None, :]
                     data_vars[name] = (("time", "n_cell"), arr, {"units": "m"})
+        if getattr(model, "socioecon", None) is not None:
+            se = model.socioecon
+            data_vars["nation_id"] = (("time", "n_cell"), se.nation_id.detach().cpu().numpy().astype(np.int32)[None, :], {"long_name": "Contiguous HESM nation ID"})
+            if se.n_nations > 0:
+                lev = se.levers
+                data_vars["nation_bargaining_power_w"] = (("time", "n_nation"), np.asarray(se.bargaining_power_w, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_carbon_tax_usd_tco2"] = (("time", "n_nation"), np.asarray(lev.carbon_tax_usd_tco2, dtype=np.float32)[None, :], {"units": "USD (tCO2)-1"})
+                data_vars["nation_desulfurization_rate"] = (("time", "n_nation"), np.asarray(lev.desulfurization_rate, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_ndc_target_frac"] = (("time", "n_nation"), np.asarray(lev.ndc_target_frac, dtype=np.float32)[None, :], {"units": "1"})
+                data_vars["nation_sai_so2_tg_yr"] = (("time", "n_nation"), np.asarray(lev.sai_so2_tg_yr, dtype=np.float32)[None, :], {"units": "Tg SO2 yr-1"})
+                data_vars["nation_voter_approval"] = (("time", "n_nation"), np.asarray(se.voter_approval, dtype=np.float32)[None, :], {"units": "1"})
         data_vars["koppen_code"] = (("time", "n_cell"), kg30.detach().cpu().numpy()[None, :])
         data_vars["koppen_major"] = (("time", "n_cell"), kg5.detach().cpu().numpy()[None, :])
         if getattr(model, "crm_distill", None) is not None or getattr(model, "rad_distill", None) is not None:
@@ -3194,15 +3270,27 @@ def _build_monthly_mean_xarray(
     if include_subgrid_2d:
         coords["crm_y"] = ("crm_y", np.arange(ny, dtype=np.float32) * model.crm.dy, {"units": "m"})
         coords["crm_x"] = ("crm_x", np.arange(nx, dtype=np.float32) * model.crm.dx, {"units": "m"})
+    if getattr(model, "socioecon", None) is not None and model.socioecon.n_nations > 0:
+        coords["n_nation"] = ("n_nation", np.arange(model.socioecon.n_nations, dtype=np.int32), {"long_name": "Contiguous HESM nation index"})
 
+    m_attrs = {
+        "Conventions": "CF-1.11 UGRID-1.0",
+        "glevel": model.cfg.glevel,
+        "co2_ppmv": model.cfg.co2_ppmv,
+    }
+    if getattr(model, "socioecon", None) is not None:
+        gmeta = getattr(model.socioecon, "governance_meta", {}) or {}
+        m_attrs.update({
+            "hesm_enabled": 1,
+            "hesm_governance_mode": str(getattr(model.cfg, "governance_mode", "heuristic")),
+            "hesm_governance_backend": str(gmeta.get("backend_used", gmeta.get("backend", "heuristic"))),
+            "hesm_gemma_model_path": str(getattr(model.cfg, "gemma_model_path", "")),
+            "hesm_gemma_seed": int(getattr(model.cfg, "gemma_seed", 42)),
+        })
     return xr.Dataset(
         data_vars=data_vars,
         coords=coords,
-        attrs={
-            "Conventions": "CF-1.11 UGRID-1.0",
-            "glevel": model.cfg.glevel,
-            "co2_ppmv": model.cfg.co2_ppmv,
-        },
+        attrs=m_attrs,
     )
 
 
@@ -3730,10 +3818,29 @@ def _write_live_preview_atomic(
         for oi, ok in enumerate(ocn_keys):
             save_payload[ok] = ocn_np[oi]
 
+    hesm_payload: dict[str, Any] | None = None
+    if getattr(model, "socioecon", None) is not None and model.socioecon.n_nations > 0:
+        from aoba.socioecon import build_hesm_telemetry_dict
+
+        se = model.socioecon
+        save_payload["nation_id"] = se.nation_id.detach().cpu().numpy().astype(np.int16)
+        area_km2_t = torch.clamp(mesh.area_cell.detach().cpu().to(torch.float64) * 1.0e-6, min=1.0)
+        pop_64 = se.population.detach().cpu().to(torch.float64)
+        save_payload["pop_density_km2"] = (pop_64 / area_km2_t).numpy().astype(np.float32)
+        save_payload["tfp_climate_level_mult"] = se.tfp_climate_mult.detach().cpu().numpy().astype(np.float32)
+        hesm_payload = build_hesm_telemetry_dict(se, mesh, year=int(year))
+
     def _do_disk_write() -> None:
         tmp_path = out_path.with_name(f".{out_path.name}.tmp.npz")
         np.savez(tmp_path, **save_payload)
         os.replace(tmp_path, out_path)
+        if hesm_payload is not None:
+            import json as _json
+
+            hesm_p = out_path.parent / "hesm_live.json"
+            hesm_tmp = out_path.parent / ".hesm_live.json.tmp"
+            hesm_tmp.write_text(_json.dumps(hesm_payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(hesm_tmp, hesm_p)
 
     if async_write:
         with _PREVIEW_THREAD_LOCK:
@@ -5129,7 +5236,13 @@ def main() -> None:
                     lwp_m = lwp_sub_m.reshape(nc_m, -1).mean(dim=-1)
                     iwp_m = iwp_sub_m.reshape(nc_m, -1).mean(dim=-1)
                     prw_m = (model.atmos.rho_d * model.atmos.q_v * model.atmos.dz_c).sum(dim=0)
-                    f_ice_m = torch.clamp(torch.sqrt(torch.clamp(model.sfc.m_seaice, min=0.0) / 450.0), 0.0, 1.0)
+                    from aoba.surface import MC_SEAICE_CRIT as _MC_SI_MON
+
+                    f_ice_m = (
+                        torch.clamp(model.sfc.f_ice_prog, 0.0, 1.0)
+                        if getattr(model.sfc, "f_ice_prog", None) is not None and model.sfc.f_ice_prog is not None
+                        else torch.clamp(torch.sqrt(torch.clamp(model.sfc.m_seaice, min=0.0) / _MC_SI_MON), 0.0, 1.0)
+                    )
                     sithick_m = torch.where(
                         f_ice_m > 1.0e-3,
                         (torch.clamp(model.sfc.m_seaice, min=0.0) / C.RHO_SEAICE) / torch.clamp(f_ice_m, min=1.0e-3),
@@ -5260,6 +5373,22 @@ def main() -> None:
                     if getattr(model, "lakes", None) is not None:
                         sample["f_lake"] = model.lakes.f_lake
                         sample["h_lake"] = model.lakes.h_lake
+                    if getattr(model, "socioecon", None) is not None:
+                        se_s = model.socioecon
+                        sample["population"] = se_s.population
+                        sample["gdp"] = se_s.gdp_cell
+                        sample["tfp_climate_level_mult"] = se_s.tfp_climate_mult
+                        sample["capital_disaster_depr"] = se_s.capital_disaster_depr
+                        nid_s = se_s.nation_id.detach().cpu().numpy()
+                        if se_s.n_nations > 0:
+                            w_c_arr = np.where(
+                                nid_s >= 0,
+                                se_s.bargaining_power_w[np.clip(nid_s, 0, se_s.n_nations - 1)],
+                                0.0,
+                            ).astype(np.float32)
+                        else:
+                            w_c_arr = np.zeros_like(nid_s, dtype=np.float32)
+                        sample["bargaining_power_w"] = torch.as_tensor(w_c_arr, device=m_sums_dev)
                     if model.sfc_sub is not None:
                         ss_d = model.sfc_sub
                         t_sub_2d = ss_d.t_ocean_ml.where(ss_d.surf_type == SURF_OCEAN, ss_d.t_canopy).reshape(nc_m, -1)
@@ -5918,6 +6047,44 @@ def main() -> None:
         _flush_daily_mean_buffers()
         _flush_shadow_csv()
         _flush_live_preview_writer()
+        if getattr(model, "socioecon", None) is not None and int(getattr(model.socioecon, "n_nations", 0)) > 0:
+            import json as _hesm_json
+            from aoba.llm_governance import make_governance_callback as _mk_gov_cb
+            from aoba.socioecon import build_hesm_telemetry_dict, step_socioecon_annual as _step_se_ann
+
+            _se_cur = model.socioecon
+            _se_el = float(_se_cur.governance_meta.get("_year_elapsed_sec", 0.0))
+            if not stop_by_end_date and _se_el >= 180.0 * C.SECONDS_PER_DAY:
+                _se_cur.governance_meta["_year_elapsed_sec"] = 0.0
+                _gov_cb = _se_cur.governance_meta.get("_cached_gov_cb")
+                if _gov_cb is None:
+                    _gov_cb = _mk_gov_cb(cfg, device=str(model.mesh.area_cell.device))
+                    _se_cur.governance_meta["_cached_gov_cb"] = _gov_cb
+                _step_se_ann(
+                    _se_cur,
+                    model.mesh,
+                    cfg,
+                    dt_yr=_se_el / (C.DAYS_PER_YEAR * C.SECONDS_PER_DAY),
+                    f_lake_cell=(model.lakes.f_lake if model.lakes is not None else None),
+                    governance_callback=_gov_cb,
+                )
+            _hesm_rec = build_hesm_telemetry_dict(_se_cur, model.mesh, year=int(year))
+            _hesm_hist_p = out_root / "hesm_history.jsonl"
+            with _hesm_hist_p.open("a", encoding="utf-8") as _hf:
+                _hf.write(_hesm_json.dumps(_hesm_rec, ensure_ascii=False) + "\n")
+            _omega_m = float(_se_cur.tfp_climate_mult.detach().cpu().mean().item())
+            print(
+                f"[HESM Y{year:04d}] pop={_hesm_rec['global_pop_billion']:.4f}B "
+                f"gdp={_hesm_rec['global_gdp_tusd']:.3f}TUSD "
+                f"co2_anthro={_hesm_rec['emis_co2_pgc_yr']:.4f}PgC/yr "
+                f"omega={_omega_m:.4f} gov={_hesm_rec['backend_used']} "
+                f"calls={_hesm_rec['inference_calls']} tools={_hesm_rec.get('total_tool_calls', 0)} "
+                f"disc={_hesm_rec.get('nations_discovered_warming', 0)}/{_hesm_rec['n_nations']} "
+                f"fb={_hesm_rec['fallback_count']} "
+                f"cbam={_hesm_rec['cbam_active']}({ _hesm_rec['cbam_quorum_weight']:.2f}) "
+                f"sai={_hesm_rec['sai_deployed_tg_so2_yr']:.2f}Tg",
+                flush=True,
+            )
         if year % max(int(out_cfg.restart_interval_years), 1) == 0 or year == years or stop_by_end_date:
             _save_restart_atomic(
                 model,

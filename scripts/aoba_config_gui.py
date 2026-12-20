@@ -61,6 +61,17 @@ from aoba.runtime import compute_optimal_chunks, detect_hardware_profile, get_ca
 
 def _coerce_like_default(val: Any, default_val: Any) -> Any:
     """Coerce JSON payload values back into the exact Python type of `default_val`."""
+    if isinstance(default_val, tuple):
+        if isinstance(val, str):
+            parts = [p.strip() for p in val.strip("[]() ").split(",") if p.strip()]
+            raw_seq = [float(p) for p in parts]
+        elif isinstance(val, (list, tuple)):
+            raw_seq = [float(x) for x in val]
+        else:
+            raw_seq = list(default_val)
+        if len(raw_seq) != len(default_val):
+            raw_seq = (raw_seq + list(default_val))[: len(default_val)]
+        return tuple(float(x) for x in raw_seq)
     if isinstance(default_val, bool):
         if isinstance(val, bool):
             return val
@@ -95,7 +106,11 @@ def count_modified_keys(cfg: dict[str, dict[str, Any]]) -> int:
         cur_sec = cfg.get(sec, {})
         for k, def_v in sec_defaults.items():
             cur_v = cur_sec.get(k, def_v)
-            if isinstance(def_v, float):
+            if isinstance(def_v, tuple):
+                cur_t = tuple(float(x) for x in cur_v) if isinstance(cur_v, (list, tuple)) else def_v
+                if len(cur_t) != len(def_v) or any(abs(a - b) > 1e-12 * max(1.0, abs(b)) for a, b in zip(cur_t, def_v)):
+                    n += 1
+            elif isinstance(def_v, float):
                 if abs(float(cur_v) - float(def_v)) > 1e-12 * max(1.0, abs(float(def_v))):
                     n += 1
             elif cur_v != def_v:
@@ -214,6 +229,8 @@ class CPUGlobePreviewEngine:
         gigantic_jet_km2yr: np.ndarray | None = None,
         solar_decl_deg: float | None = None,
         subsolar_lon_deg: float | None = None,
+        nation_id: np.ndarray | None = None,
+        pop_density_km2: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Regrid irregular SCVT cell arrays onto `[180, 360]` on CPU and encode compact Uint8 rasters for 6 globes."""
         t0 = time.perf_counter()
@@ -366,6 +383,31 @@ class CPUGlobePreviewEngine:
             extra_b64["solar_decl_deg"] = round(float(solar_decl_deg), 3)
         if subsolar_lon_deg is not None:
             extra_b64["subsolar_lon_deg"] = round(float(subsolar_lon_deg), 3)
+        if nation_id is not None and nation_id.shape[0] == lat_deg.shape[0]:
+            nid_arr = np.asarray(nation_id, dtype=np.int16)
+            nat_grid = nid_arr[nn1].reshape(self.GRID_H, self.GRID_W)
+            nat_grid = np.where(surf_grid == 1, nat_grid, np.int16(-1))
+            nat_u8 = np.where(nat_grid >= 0, np.clip(nat_grid, 0, 254), 255).astype(np.uint8)
+            extra_b64["nation_id_b64"] = base64.b64encode(nat_u8.tobytes()).decode("ascii")
+            border = np.zeros((self.GRID_H, self.GRID_W), dtype=np.uint8)
+            nat_l = np.roll(nat_grid, 1, axis=1)
+            nat_r = np.roll(nat_grid, -1, axis=1)
+            b_h = (nat_grid >= 0) & (((nat_l >= 0) & (nat_l != nat_grid)) | ((nat_r >= 0) & (nat_r != nat_grid)))
+            b_v = np.zeros_like(b_h)
+            b_v[1:, :] |= (nat_grid[1:, :] >= 0) & (nat_grid[:-1, :] >= 0) & (nat_grid[1:, :] != nat_grid[:-1, :])
+            b_v[:-1, :] |= (nat_grid[:-1, :] >= 0) & (nat_grid[1:, :] >= 0) & (nat_grid[:-1, :] != nat_grid[1:, :])
+            border[(b_h | b_v) & (coast == 0)] = 1
+            extra_b64["border_b64"] = base64.b64encode(border.tobytes()).decode("ascii")
+        if pop_density_km2 is not None and pop_density_km2.shape[0] == lat_deg.shape[0]:
+            pd_pos = np.maximum(np.asarray(pop_density_km2, dtype=np.float32), 0.0)
+            pd_g = np.where(surf_grid == 1, (pd_pos[idxs] * w).sum(axis=1).reshape(self.GRID_H, self.GRID_W), 0.0)
+            u_idx = np.where(
+                pd_g > 80.0,
+                np.clip(np.log(np.maximum(pd_g, 80.0) / 80.0) / math.log(2500.0 / 80.0), 0.0, 1.0),
+                0.0,
+            )
+            extra_b64["urban_b64"] = self._quantize_u8(u_idx, 0.0, 1.0)
+            extra_b64["pop_dens_b64"] = self._quantize_u8(np.log1p(pd_g) / math.log1p(5000.0), 0.0, 1.0)
 
         cpu_ms = (time.perf_counter() - t0) * 1000.0
         lo3, hi3 = float(esm_range[0]), float(esm_range[1])
@@ -416,6 +458,9 @@ _ESM_GLOBE_SPECS: dict[str, tuple[str, float, float, str]] = {
     "ocn_chl_sfc": ("Ocean Chl [mg m⁻³]", 0.0, 2.0, "ocean"),
     "ocn_o2_sfc": ("Ocean O₂ [mmol m⁻³]", 140.0, 360.0, "ocean"),
     "wave_hs_m": ("Wave Height H_s [m]", 0.0, 8.0, "ocean"),
+    "pop_density_km2": ("Pop Density [人/km²]", 0.0, 1500.0, "land"),
+    "nation_id": ("Nation Block ID [-]", 0.0, 31.0, "land"),
+    "tfp_climate_level_mult": ("Climate TFP Mult Ω [-]", 0.65, 1.02, "land"),
 }
 _FL_M2S_TO_KM2YR = 1.0e6 * 365.2425 * 86400.0
 
@@ -528,6 +573,12 @@ def _load_zarr_frame_payload(
         n_ocn = int(ocn_lat_deg.shape[0]) if ocn_lat_deg is not None else -1
 
         def _has_var(key: str) -> bool:
+            if key == "pop_density_km2" and key not in ds and "population" in ds:
+                pop_v = np.maximum(np.asarray(ds["population"].isel(time=idx).values, dtype=np.float64), 0.0)
+                return (pop_v / np.maximum(area_cell_m2 * 1.0e-6, 1.0)).astype(np.float32), True
+            if key == "nation_id" and key in ds:
+                arr_n = np.asarray(ds["nation_id"].isel(time=idx).values, dtype=np.float32) if "time" in ds["nation_id"].dims else np.asarray(ds["nation_id"].values, dtype=np.float32)
+                return np.where(arr_n >= 0, arr_n, np.float32("nan")), True
             if key in ds and ds[key].shape[-1] in (n_cell, n_ocn):
                 return True
             if key == "ocn_o2_sfc" and "ocn_o2" in ds and ds["ocn_o2"].shape[-1] in (n_cell, n_ocn):
@@ -535,6 +586,10 @@ def _load_zarr_frame_payload(
             if key == "volc_aod" and any(a in ds for a in ("aod_so4", "aod_ss", "aod_bc", "aod_oc")):
                 return True
             if key == "f_wetland" and "f_lake" in ds:
+                return True
+            if key == "pop_density_km2" and "population" in ds and ds["population"].shape[-1] == n_cell:
+                return True
+            if key == "nation_id" and "nation_id" in ds and ds["nation_id"].shape[-1] == n_cell:
                 return True
             return False
 
@@ -544,16 +599,24 @@ def _load_zarr_frame_payload(
 
         surf_type = None
         z_topo = None
+        area_cell_m2 = None
         if "surf_type" in ds:
             surf_type = np.asarray(ds["surf_type"].values, dtype=np.int8)
-        elif (out_root / "mesh.zarr").exists():
+        if "area_cell" in ds:
+            area_cell_m2 = np.asarray(ds["area_cell"].values, dtype=np.float64)
+        if (surf_type is None or area_cell_m2 is None) and (out_root / "mesh.zarr").exists():
             m = xr.open_zarr(out_root / "mesh.zarr", consolidated=False)
-            surf_type = np.asarray(m["surf_type"].values, dtype=np.int8)
+            if surf_type is None and "surf_type" in m:
+                surf_type = np.asarray(m["surf_type"].values, dtype=np.int8)
             if "z_topo" in m:
                 z_topo = np.asarray(m["z_topo"].values, dtype=np.float32)
+            if area_cell_m2 is None and "area_cell" in m:
+                area_cell_m2 = np.asarray(m["area_cell"].values, dtype=np.float64)
             m.close()
         if surf_type is None:
             surf_type = np.ones_like(lat_deg, dtype=np.int8)
+        if area_cell_m2 is None:
+            area_cell_m2 = np.full(n_cell, (4.0 * math.pi * 6371220.0 ** 2) / max(n_cell, 1), dtype=np.float64)
 
         t_ocn = np.asarray(ds["t_ocean_ml"].isel(time=idx).values, dtype=np.float32) if "t_ocean_ml" in ds else np.full_like(lat_deg, 288.0)
         t_can = np.asarray(ds["t_canopy"].isel(time=idx).values, dtype=np.float32) if "t_canopy" in ds else t_ocn
@@ -602,6 +665,12 @@ def _load_zarr_frame_payload(
                         val = val[0]
                     return val * _FL_M2S_TO_KM2YR, True
                 return None, False
+            if key == "pop_density_km2" and key not in ds and "population" in ds:
+                pop_v = np.maximum(np.asarray(ds["population"].isel(time=idx).values, dtype=np.float64), 0.0)
+                return (pop_v / np.maximum(area_cell_m2 * 1.0e-6, 1.0)).astype(np.float32), True
+            if key == "nation_id" and key in ds:
+                arr_n = np.asarray(ds["nation_id"].isel(time=idx).values, dtype=np.float32) if "time" in ds["nation_id"].dims else np.asarray(ds["nation_id"].values, dtype=np.float32)
+                return np.where(arr_n >= 0, arr_n, np.float32("nan")), True
             if key in ds and ds[key].shape[-1] in (n_cell, n_ocn):
                 val = np.asarray(ds[key].isel(time=idx).values, dtype=np.float32)
                 if val.ndim >= 2:
@@ -672,6 +741,14 @@ def _load_zarr_frame_payload(
         elv_km2yr, _ = _extract_esm("elves_rate")
         bj_km2yr, _ = _extract_esm("blue_jet_rate")
         gj_km2yr, _ = _extract_esm("gigantic_jet_rate")
+        nation_id_arr = None
+        if "nation_id" in ds:
+            nid_v = ds["nation_id"].isel(time=idx).values if "time" in ds["nation_id"].dims else ds["nation_id"].values
+            nation_id_arr = np.asarray(nid_v, dtype=np.int16)
+        pop_dens_arr = None
+        if "population" in ds:
+            pop_v = np.maximum(np.asarray(ds["population"].isel(time=idx).values, dtype=np.float64), 0.0)
+            pop_dens_arr = (pop_v / np.maximum(area_cell_m2 * 1.0e-6, 1.0)).astype(np.float32)
 
         return {
             "lat_deg": lat_deg,
@@ -706,9 +783,25 @@ def _load_zarr_frame_payload(
             "elves_km2yr": elv_km2yr,
             "blue_jet_km2yr": bj_km2yr,
             "gigantic_jet_km2yr": gj_km2yr,
+            "nation_id": nation_id_arr,
+            "pop_density_km2": pop_dens_arr,
         }
     finally:
         ds.close()
+
+
+def _read_hesm_live_json(out_root: Path | None) -> dict[str, Any] | None:
+    """Safely load optional `hesm_live.json` telemetry from an active or completed run directory."""
+    if out_root is None:
+        return None
+    hp = out_root / "hesm_live.json"
+    if not hp.is_file():
+        return None
+    try:
+        data = json.loads(hp.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and data.get("enabled") else None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
 
 
 def _read_csv_series(out_root: Path, max_points: int = 800) -> dict[str, list[float]]:
@@ -1653,6 +1746,7 @@ class RunManager:
                             "active_processes": active_fast,
                             "log_tail": _tail_log_lines(out_p / "run.log", n_lines=80),
                             "csv": csv_fast,
+                            "hesm": _read_hesm_live_json(out_p),
                         }
             except OSError:
                 pass
@@ -1697,6 +1791,7 @@ class RunManager:
             "active_frame_idx": -1,
             "raster": None,
             "meta": {},
+            "hesm": None,
         }
         if not chosen_str:
             return payload
@@ -1705,6 +1800,7 @@ class RunManager:
         if not out_root.exists():
             payload["meta"] = {"status": "waiting_for_dir"}
             return payload
+        payload["hesm"] = _read_hesm_live_json(out_root)
 
         if meta_entry is not None:
             payload["csv"] = meta_entry["csv"]
@@ -1814,6 +1910,8 @@ class RunManager:
                         )
                         solar_decl_deg = float(zf["solar_decl_deg"]) if "solar_decl_deg" in zfiles else None
                         subsolar_lon_deg = float(zf["subsolar_lon_deg"]) if "subsolar_lon_deg" in zfiles else None
+                        nation_id_arr = np.asarray(zf["nation_id"], dtype=np.int16) if "nation_id" in zfiles else None
+                        pop_dens_arr = np.asarray(zf["pop_density_km2"], dtype=np.float32) if "pop_density_km2" in zfiles else None
                         if has_ocn_mesh:
                             ocn_lat_deg = np.asarray(zf["ocn_lat_deg"], dtype=np.float32)
                             ocn_lon_deg = np.asarray(zf["ocn_lon_deg"], dtype=np.float32)
@@ -1850,6 +1948,8 @@ class RunManager:
                             f3 = gj_km2yr
                         elif esm_field in zfiles:
                             f3 = np.asarray(zf[esm_field], dtype=np.float32)
+                            if esm_field == "nation_id":
+                                f3 = np.where(f3 >= 0, f3, np.float32("nan"))
                         else:
                             esm_missing = True
                             f3 = np.full_like(t2_c, float(spec[1]))
@@ -1883,6 +1983,7 @@ class RunManager:
                         lightning_km2yr=lgt_km2yr, sprite_km2yr=spr_km2yr,
                         elves_km2yr=elv_km2yr, blue_jet_km2yr=bj_km2yr, gigantic_jet_km2yr=gj_km2yr,
                         solar_decl_deg=solar_decl_deg, subsolar_lon_deg=subsolar_lon_deg,
+                        nation_id=nation_id_arr, pop_density_km2=pop_dens_arr,
                     )
                     meta = {
                         "source": "live_preview.npz",
@@ -1939,6 +2040,7 @@ class RunManager:
                         lightning_km2yr=zdat["lightning_km2yr"], sprite_km2yr=zdat["sprite_km2yr"],
                         elves_km2yr=zdat["elves_km2yr"], blue_jet_km2yr=zdat["blue_jet_km2yr"],
                         gigantic_jet_km2yr=zdat["gigantic_jet_km2yr"],
+                        nation_id=zdat.get("nation_id"), pop_density_km2=zdat.get("pop_density_km2"),
                     )
                     sim_d = float(finfo["sim_days"])
                     run_toml_p = out_root / "run_config.toml"
@@ -2299,6 +2401,15 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   .edu-preset-btn.active { background: rgba(14, 165, 233, 0.22); border-color: var(--accent); color: #e0f2fe; font-weight: 700; }
   #btn-edu-toggle.active { background: rgba(16, 185, 129, 0.22); border-color: #34d399; color: #d1fae5; }
   .edu-spec-bar { font-size: 11.5px; color: #a5f3fc; background: rgba(14, 165, 233, 0.10); border: 1px solid rgba(56, 189, 248, 0.28); border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; line-height: 1.45; }
+  .hesm-split { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 14px; margin-top: 10px; }
+  @media (max-width: 1080px) { .hesm-split { grid-template-columns: 1fr; } }
+  .hesm-scroll { max-height: 410px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
+  .hesm-nation-card { background: rgba(15, 23, 42, 0.72); border: 1px solid #1e293b; border-radius: 9px; padding: 8px 10px; font-size: 11.5px; }
+  .hesm-cop-item { background: rgba(15, 23, 42, 0.65); border: 1px solid #1e293b; border-radius: 8px; padding: 7px 10px; font-size: 11.5px; }
+  .hesm-pill { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; border: 1px solid #334155; background: rgba(30, 41, 59, 0.8); color: #cbd5e1; }
+  .hesm-pill.ok { border-color: rgba(16, 185, 129, 0.45); background: rgba(16, 185, 129, 0.14); color: #6ee7b7; }
+  .hesm-pill.warn { border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.14); color: #fcd34d; }
+  .hesm-bar-wrap { display: flex; height: 7px; border-radius: 4px; overflow: hidden; background: #0b1120; margin-top: 4px; }
   .edu-pin-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 12.5px; color: #cbd5e1; }
 </style>
 </head>
@@ -2533,6 +2644,18 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           <h2 data-i18n="ice_chart_title">氷床加速係数 &amp; EMA 減衰曲線</h2>
           <canvas id="iceCanvas" width="600" height="220"></canvas>
         </div>
+        <div class="card" id="hesm-config-card">
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+            <h2 style="margin:0;" data-i18n="hesm_cfg_title">🏛️ 内生社会経済・AI国家代表・COP国際交渉 (HESM)</h2>
+            <span id="hesm-gemma-badge" class="sub" style="margin:0; font-size:11px;">Checking Gemma cache...</span>
+          </div>
+          <div class="preset-row" style="margin-bottom:8px;">
+            <button type="button" class="preset-btn" id="btn-hesm-gemma" onclick="applyHesmPreset('local_gemma')" data-i18n="btn_hesm_gemma">🤖 AI Gemma 国家交渉 ON</button>
+            <button type="button" class="preset-btn" id="btn-hesm-heur" onclick="applyHesmPreset('heuristic')" data-i18n="btn_hesm_heur">⚖️ 高速ルール国家 ON</button>
+            <button type="button" class="preset-btn" id="btn-hesm-off" onclick="applyHesmPreset('off')" data-i18n="btn_hesm_off">⏸️ HESM OFF</button>
+          </div>
+          <div id="socioecon-fields"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -2638,6 +2761,8 @@ _HTML_PAGE = r"""<!DOCTYPE html>
             <label class="switch"><input type="checkbox" id="hima-night-ir" checked onchange="markHeroDirty()" /> <span data-i18n="hima_night_ir">🌙 夜間 GeoColor 赤外雲</span></label>
             <label class="switch"><input type="checkbox" id="hima-glint" checked onchange="markHeroDirty()" /> <span data-i18n="hima_glint">✨ 海洋サングリント＆白波</span></label>
             <label class="switch"><input type="checkbox" id="hima-tle" checked onchange="markHeroDirty()" /> <span data-i18n="hima_tle">⚡ 雷・スプライト (TLE)</span></label>
+            <label class="switch"><input type="checkbox" id="hima-borders" checked onchange="markHeroDirty()" /> <span data-i18n="hima_borders">🗺️ 国境線</span></label>
+            <label class="switch"><input type="checkbox" id="hima-urban" checked onchange="markHeroDirty()" /> <span data-i18n="hima_urban">🏙️ 都市域・夜間都市光</span></label>
           </div>
           <div id="hima-sun-info" style="font-size:11.5px; color:#94a3b8; background:rgba(15,23,42,0.55); padding:8px 10px; border-radius:8px; border:1px solid var(--border);" data-i18n="hima_sun_wait">
             太陽直下点: 計算待機中...（ドラッグ回転は下の6地球儀と同期）
@@ -2679,6 +2804,8 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           </div>
           <div id="theater-hima-ctrls" style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; border-left:1px solid #334155; padding-left:10px;">
             <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="theater-tle" checked onchange="document.getElementById('hima-tle').checked=this.checked; markHeroDirty();" /> <span data-i18n="hima_tle">⚡ 雷・スプライト (TLE)</span></label>
+            <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="theater-borders" checked onchange="document.getElementById('hima-borders').checked=this.checked; markHeroDirty();" /> <span data-i18n="hima_borders">🗺️ 国境線</span></label>
+            <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="theater-urban" checked onchange="document.getElementById('hima-urban').checked=this.checked; markHeroDirty();" /> <span data-i18n="hima_urban">🏙️ 都市域・夜間都市光</span></label>
           </div>
           <div id="theater-ocn-ctrls" style="display:none; flex-wrap:wrap; gap:8px; align-items:center; border-left:1px solid #334155; padding-left:10px;">
             <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="theater-stream-chk" checked onchange="document.getElementById('ocn-stream-mini').checked=this.checked; resetStreamParticles();" /> <span data-i18n="lbl_stream">🌀流線</span></label>
@@ -2807,6 +2934,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
                 <option value="ocn_chl_sfc" data-i18n="esm_chl">海洋 Chl [mg/m³]</option>
                 <option value="ocn_o2_sfc" data-i18n="esm_o2">海洋溶存 O₂ [mmol/m³]</option>
                 <option value="wave_hs_m" data-i18n="esm_wave">有義波高 H_s [m]</option>
+                <option value="pop_density_km2" data-i18n="esm_pop_dens">人口密度 [人/km²]</option>
+                <option value="nation_id" data-i18n="esm_nation_id">国家ブロック ID</option>
+                <option value="tfp_climate_level_mult" data-i18n="esm_omega_tfp">気候 TFP 乗数 Ω</option>
               </select>
               <button class="globe-fs-btn" onclick="openGlobeTheater('lai')" title="全画面表示 / Fullscreen">⛶</button>
             </div>
@@ -2815,6 +2945,26 @@ _HTML_PAGE = r"""<!DOCTYPE html>
           <canvas id="globeLAI" class="globe-canvas" width="300" height="300" ondblclick="openGlobeTheater('lai')"></canvas>
           <div id="g-esm-cbar" class="cbar" style="background:linear-gradient(90deg, #92704a, #a3a332, #4d9e38, #15803d, #064e3b);"></div>
           <div id="g-esm-cbar-labels" class="cbar-labels"><span>0</span><span>2</span><span>4</span><span>7 m²/m²</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="hesm-monitor-card" style="display:none; margin-bottom:14px;">
+      <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+        <div>
+          <h2 style="margin:0;" data-i18n="hesm_mon_title">🏛️ AI 国家代表：国内意思決定 ＆ COP 国際交渉モニター</h2>
+          <p class="sub" style="margin:2px 0 0;" data-i18n="hesm_mon_sub">発電投資・炭素税・有権者支持率・政権交代・CBAM/SAI国際協調と外交声明をリアルタイム監視します。</p>
+        </div>
+        <div id="hesm-summary-pills" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;"></div>
+      </div>
+      <div class="hesm-split">
+        <div>
+          <div style="font-size:12px; font-weight:700; color:#bae6fd; margin-bottom:6px;" data-i18n="hesm_left_hdr">各国政権・支持率・国内政策レバー (交渉力 W_b 順)</div>
+          <div id="hesm-nations-box" class="hesm-scroll"></div>
+        </div>
+        <div>
+          <div style="font-size:12px; font-weight:700; color:#fde68a; margin-bottom:6px;" data-i18n="hesm_right_hdr">4年周期 COP サミット 2ラウンド交渉・外交声明</div>
+          <div id="hesm-cop-box" class="hesm-scroll"></div>
         </div>
       </div>
     </div>
@@ -2878,6 +3028,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         <h2 data-i18n="docs_menu_title">モデルドキュメント</h2>
         <div style="display:flex; flex-direction:column; gap:6px; margin-bottom:12px;">
           <button onclick="loadDoc('formulation')" id="docbtn-formulation" class="preset-btn active" data-i18n="doc_formulation">数理定式化モデル記述書 (全12章)</button>
+          <button onclick="loadDoc('formulation_hesm')" id="docbtn-formulation_hesm" class="preset-btn" data-i18n="doc_formulation_hesm">HESM 社会経済・AI国家定式化</button>
           <button onclick="loadDoc('configurations')" id="docbtn-configurations" class="preset-btn" data-i18n="doc_configurations">実験構成例 (Configurations)</button>
           <button onclick="loadDoc('architecture')" id="docbtn-architecture" class="preset-btn" data-i18n="doc_architecture">アーキテクチャ ＆ 根拠文献</button>
           <button onclick="loadDoc('readme')" id="docbtn-readme" class="preset-btn" data-i18n="doc_readme">概要・クイックスタート (README)</button>
@@ -3186,7 +3337,8 @@ const BGC_DETAIL_KEYS = [
 const TAB123_SECTIONS = new Set(["grid", "forcing", "icesheet", "output"]);
 let MON = {
   raster: null, rawT2: null, rawOLR: null, rawLAI: null, rawHCanopy: null, rawSoilWet: null, rawSurf: null, rawCoast: null,
-  rawLight: null, rawSprite: null, esmField: "lai", esmLabel: "LAI [m² m⁻²]", esmMissing: false,
+  rawLight: null, rawSprite: null, rawNationId: null, rawBorder: null, rawUrban: null, rawPopDens: null, hesm: null,
+  esmField: "lai", esmLabel: "LAI [m² m⁻²]", esmMissing: false,
   outDir: "", lastMtime: 0, lastQuerySig: "",
   frameQueue: [], paceMs: 760, lastArrivalTs: 0, lastSwapTs: 0
 };
@@ -3438,6 +3590,20 @@ const I18N = {
     doc_architecture: "アーキテクチャ ＆ 根拠文献",
     doc_configurations: "実験構成例 (Configurations)",
     doc_readme: "概要・クイックスタート (README)",
+    doc_formulation_hesm: "HESM 社会経済・AI国家定式化",
+    hesm_cfg_title: "🏛️ 内生社会経済・AI国家代表・COP国際交渉 (HESM)",
+    btn_hesm_gemma: "🤖 AI Gemma 国家交渉 ON",
+    btn_hesm_heur: "⚖️ 高速ルール国家 ON",
+    btn_hesm_off: "⏸️ HESM OFF",
+    hima_borders: "🗺️ 国境線",
+    hima_urban: "🏙️ 都市域・夜間都市光",
+    esm_pop_dens: "人口密度 [人/km²]",
+    esm_nation_id: "国家ブロック ID",
+    esm_omega_tfp: "気候 TFP 乗数 Ω",
+    hesm_mon_title: "🏛️ AI 国家代表：国内意思決定 ＆ COP 国際交渉モニター",
+    hesm_mon_sub: "発電投資・炭素税・有権者支持率・政権交代・CBAM/SAI国際協調と外交声明をリアルタイム監視します。",
+    hesm_left_hdr: "各国政権・支持率・国内政策レバー (交渉力 W_b 順)",
+    hesm_right_hdr: "4年周期 COP サミット 2ラウンド交渉・外交声明",
     docs_toc_title: "目次 (クリックで移動)",
   },
   en: {
@@ -3679,6 +3845,20 @@ const I18N = {
     doc_architecture: "Architecture & Literature Traceability",
     doc_configurations: "Experiment Configurations",
     doc_readme: "Overview & Quick Start (README)",
+    doc_formulation_hesm: "HESM Socioeconomics & AI Governance",
+    hesm_cfg_title: "🏛️ Endogenous Socioeconomics & AI-Nation COP Governance (HESM)",
+    btn_hesm_gemma: "🤖 AI Gemma Nations ON",
+    btn_hesm_heur: "⚖️ Fast Rule Nations ON",
+    btn_hesm_off: "⏸️ HESM OFF",
+    hima_borders: "🗺️ Borders",
+    hima_urban: "🏙️ Urban & City Lights",
+    esm_pop_dens: "Pop Density [/km²]",
+    esm_nation_id: "Nation Block ID",
+    esm_omega_tfp: "Climate TFP Mult Ω",
+    hesm_mon_title: "🏛️ AI-Nation Governance: Domestic Policy & COP Negotiation Monitor",
+    hesm_mon_sub: "Live tracker for energy investment mix, carbon tax, voter approval, turnovers, CBAM/SAI treaties, and diplomatic statements.",
+    hesm_left_hdr: "National Regimes, Approval & Domestic Levers (Ranked by Power W_b)",
+    hesm_right_hdr: "Quadrennial 2-Round COP Summit & Diplomatic Statements",
     docs_toc_title: "Table of Contents",
   },
 };
@@ -4023,6 +4203,7 @@ async function fetchInitial() {
   renderAll();
   await autoTuneChunks(true);
   fetchCO2Catalog();
+  fetchHesmStatus();
   fetch("/api/runs/discover").then(r => r.json()).then(d => {
     if (d && Array.isArray(d.discovered_dirs)) {
       MON.discoveredDirs = d.discovered_dirs;
@@ -4098,6 +4279,10 @@ function switchTab(id, btn) {
 function isModified(sec, key) {
   const def = STATE.defaults[sec]?.[key];
   const cur = STATE.config[sec]?.[key];
+  if (Array.isArray(def)) {
+    if (!Array.isArray(cur) || cur.length !== def.length) return true;
+    return def.some((d, i) => Math.abs(Number(cur[i]) - Number(d)) > 1e-12 * Math.max(1, Math.abs(Number(d))));
+  }
   if (typeof def === "number") return Math.abs(Number(cur) - def) > 1e-12 * Math.max(1, Math.abs(def));
   return cur !== def;
 }
@@ -4111,9 +4296,12 @@ function countModified() {
 
 function setKey(sec, key, val) {
   const def = STATE.defaults[sec]?.[key];
-  if (typeof def === "boolean") val = Boolean(val);
+  if (Array.isArray(def)) {
+    const parts = String(val || "").split(",").map(s => Number(s.trim())).filter(x => !Number.isNaN(x));
+    val = parts.length === def.length ? parts : def.slice();
+  } else if (typeof def === "boolean") val = Boolean(val);
   else if (typeof def === "number") {
-    const intKeys = ["glevel","ocean_glevel","ocean_stride","ocean_bgc_stride","nz","ocean_nz","crm_nx","crm_ny","n_host_dyn_substeps","n_crm_dyn_substeps","rad_stride","crm_col_chunk","rad_col_chunk","earth2014_stride","years","monthly_mean_periods_per_year","snapshots_periods_per_year","restart_interval_years","land_eb_iterations"];
+    const intKeys = ["glevel","ocean_glevel","ocean_stride","ocean_bgc_stride","nz","ocean_nz","crm_nx","crm_ny","n_host_dyn_substeps","n_crm_dyn_substeps","rad_stride","crm_col_chunk","rad_col_chunk","earth2014_stride","years","monthly_mean_periods_per_year","snapshots_periods_per_year","restart_interval_years","land_eb_iterations","socioecon_n_nations","domestic_period_yr","cop_period_yr","cop_max_rounds","socioecon_recluster_period_yr","gemma_seed"];
     val = intKeys.includes(key) ? Math.round(Number(val)) : Number(val);
     if (Number.isNaN(val)) val = def;
     if (sec === "forcing" && (key === "ocean_stride" || key === "ocean_bgc_stride")) val = Math.max(1, val);
@@ -4276,6 +4464,19 @@ function buildFieldRow(sec, key, skipKeys = []) {
     </select>`;
   } else if (key === "start_date" || key === "end_date" || key === "fixed_insolation_date") {
     ctrl = `<input type="date" value="${String(cur||"")}" onchange="setKey('${sec}','${key}',this.value)" />`;
+  } else if (key === "socioecon_init_mode") {
+    ctrl = `<select onchange="setKey('${sec}','${key}',this.value)">
+      <option value="historical_1850" ${cur==="historical_1850"?"selected":""}>${ja?"historical_1850 (環境収容力比例・1850年全球基準)":"historical_1850 (suitability-weighted 1850 totals)"}</option>
+      <option value="emergent_niche" ${cur==="emergent_niche"?"selected":""}>${ja?"emergent_niche (純粋創発気候ニッチ密度)":"emergent_niche (pure emergent climate niche)"}</option>
+    </select>`;
+  } else if (key === "governance_mode") {
+    ctrl = `<select onchange="setKey('${sec}','${key}',this.value)">
+      <option value="heuristic" ${cur==="heuristic"?"selected":""}>${ja?"heuristic (決定論的ルールベース政策)":"heuristic (deterministic rule-based policy)"}</option>
+      <option value="local_gemma" ${cur==="local_gemma"?"selected":""}>${ja?"local_gemma (ローカル量子化 Gemma + 自動フォールバック)":"local_gemma (offline Gemma JSON + fallback)"}</option>
+    </select>`;
+  } else if (Array.isArray(def)) {
+    const arrTxt = Array.isArray(cur) ? cur.join(", ") : String(cur);
+    ctrl = `<input type="text" value="${arrTxt.replace(/"/g,'&quot;')}" onchange="setKey('${sec}','${key}',this.value)" />`;
   } else if (typeof def === "boolean") {
     ctrl = `<label class="switch"><input type="checkbox" ${cur?"checked":""} onchange="setKey('${sec}','${key}',this.checked)" /> <span>${cur?"ON":"OFF"}</span></label>`;
   } else if (typeof def === "number") {
@@ -4629,7 +4830,9 @@ function setQuickCrmSfcShareMode(mode) {
   } else if (mode === "one_to_one") {
     f.crm_sfc_tiles = 0;
   } else {
-    f.crm_sfc_tiles = Math.min(nCrm, Math.max(2, Math.min(8, nCrm >= 8 ? 8 : Math.max(2, Math.floor(nCrm / 2)))));
+    f.crm_sfc_tiles = (ny > 1 && nx > 1)
+      ? Math.min(nCrm, 4)
+      : Math.min(nCrm, Math.max(2, Math.min(8, nCrm >= 8 ? 8 : Math.max(2, Math.floor(nCrm / 2)))));
   }
   renderAll();
   autoTuneChunks(true);
@@ -4643,7 +4846,7 @@ function syncQuickCrmShareUI() {
   const ny = spOn ? Math.max(1, Math.round(g.crm_ny ?? 1)) : 1;
   const nx = spOn ? Math.max(1, Math.round(g.crm_nx ?? 1)) : 1;
   const nCrm = ny * nx;
-  const rawReq = Math.max(0, Math.round(f.crm_sfc_tiles ?? 8));
+  const rawReq = Math.max(0, Math.round(f.crm_sfc_tiles ?? 4));
   const [nyT, nxT] = resolveCrmSfcTileGridJS(ny, nx, rawReq);
   const nTiles = nyT * nxT;
   const colsPerTile = Math.max(1, Math.round(nCrm / Math.max(nTiles, 1)));
@@ -4727,6 +4930,9 @@ function renderAll() {
   }
   renderSectionContainer("forcing", "forcing-fields");
   renderSectionContainer("icesheet", "icesheet-fields");
+  renderSectionContainer("socioecon", "socioecon-fields");
+  syncHesmConfigUI();
+  renderHesmMonitor();
   renderSectionContainer("output", "output-fields");
   syncQuickOceanTimeUI();
   renderSectionButtons();
@@ -4803,7 +5009,7 @@ function detectActiveResolutionPreset() {
   const nz = Number(g.nz ?? 64);
   const onz = Number(f.ocean_nz ?? 64);
   const sp = Boolean(f.enable_superparam ?? true);
-  if (!sp || (Number(g.crm_nx ?? 32) <= 1 && Number(g.crm_ny ?? 1) <= 1)) return "gcrm";
+  if (!sp || (Number(g.crm_nx ?? 24) <= 1 && Number(g.crm_ny ?? 24) <= 1)) return "gcrm";
   if (gl === 4 && ogl === 4 && nz <= 28 && onz <= 20) return "edu_light";
   if (gl === 6 && ogl === 7 && nz === 64) return "ag6_og7_ossp";
   if (gl === 5 && ogl === 5 && nz === 64) return "ag5_og5_ossp";
@@ -4892,38 +5098,45 @@ function syncPresetActiveStates() {
 function applyResolutionPreset(kind) {
   const g = STATE.config.grid || (STATE.config.grid = {});
   const f = STATE.config.forcing || (STATE.config.forcing = {});
+  const os = STATE.config.ossp || (STATE.config.ossp = {});
   if (kind === "ag6_og7_ossp" || kind === "ag6_og7") {
     Object.assign(g, {
       glevel: 6, atmos_grid_mode: "ac", nz: 64, z_top: 90000.0, dz_min: 60.0, z_sponge_base: 64000.0,
-      crm_nx: 32, crm_ny: 1, crm_dx: 2000.0, dt_host: 720.0, n_crm_dyn_substeps: 12, rad_stride: 5,
+      crm_nx: 24, crm_ny: 24, crm_dx: 1250.0, dt_host: 720.0, n_crm_dyn_substeps: 16, rad_stride: 5,
+      enable_fp16_fast_dynamics: true, chem_fct_stride: 2,
     });
     Object.assign(f, {
-      ocean_glevel: 7, ocean_nz: 64, ocean_grid_mode: "bc", ocean_stride: 4, ocean_bgc_stride: 2, h_ml_ocean: 10.0,
-      crm_sfc_tiles: 8, enable_superparam: true, enable_crm_self_distill: true, enable_rad_self_distill: true, crm_distill_stride: 64,
+      ocean_glevel: 7, ocean_nz: 64, ocean_grid_mode: "bc", ocean_stride: 6, ocean_bgc_stride: 2, h_ml_ocean: 10.0,
+      crm_sfc_tiles: 4, enable_superparam: true, enable_crm_self_distill: true, enable_rad_self_distill: true, crm_distill_stride: 5121,
       enable_nonoro_gwd: true, enable_red_sprites: true,
     });
+    Object.assign(os, { enable_async_teacher_crm: true, async_teacher_stride: 2 });
     showToast(LANG === "ja" ? "解像度プリセット AG6 OG7 OSSP を適用しました" : "Applied AG6 OG7 OSSP resolution preset");
   } else if (kind === "ag5_og5_ossp") {
     Object.assign(g, {
       glevel: 5, atmos_grid_mode: "ac", nz: 64, z_top: 90000.0, dz_min: 60.0, z_sponge_base: 64000.0,
-      crm_nx: 32, crm_ny: 1, crm_dx: 2000.0, dt_host: 720.0, n_crm_dyn_substeps: 12, rad_stride: 5,
+      crm_nx: 24, crm_ny: 24, crm_dx: 1250.0, dt_host: 720.0, n_crm_dyn_substeps: 16, rad_stride: 5,
+      enable_fp16_fast_dynamics: true, chem_fct_stride: 2,
     });
     Object.assign(f, {
-      ocean_glevel: 5, ocean_nz: 64, ocean_grid_mode: "bc", ocean_stride: 4, ocean_bgc_stride: 2, h_ml_ocean: 10.0,
-      crm_sfc_tiles: 8, enable_superparam: true, enable_crm_self_distill: true, enable_rad_self_distill: true, crm_distill_stride: 32,
+      ocean_glevel: 5, ocean_nz: 64, ocean_grid_mode: "bc", ocean_stride: 6, ocean_bgc_stride: 2, h_ml_ocean: 10.0,
+      crm_sfc_tiles: 4, enable_superparam: true, enable_crm_self_distill: true, enable_rad_self_distill: true, crm_distill_stride: 1281,
       enable_nonoro_gwd: true, enable_red_sprites: true,
     });
+    Object.assign(os, { enable_async_teacher_crm: true, async_teacher_stride: 2 });
     showToast(LANG === "ja" ? "解像度プリセット AG5 OG5 OSSP を適用しました" : "Applied AG5 OG5 OSSP resolution preset");
   } else if (kind === "ag4_og7_spinup" || kind === "ag4_og7") {
     Object.assign(g, {
       glevel: 4, atmos_grid_mode: "ac", nz: 64, z_top: 90000.0, dz_min: 60.0, z_sponge_base: 64000.0,
-      crm_nx: 32, crm_ny: 1, crm_dx: 2000.0, dt_host: 900.0, n_crm_dyn_substeps: 15, rad_stride: 4,
+      crm_nx: 24, crm_ny: 24, crm_dx: 1250.0, dt_host: 900.0, n_crm_dyn_substeps: 20, rad_stride: 4,
+      enable_fp16_fast_dynamics: true, chem_fct_stride: 2,
     });
     Object.assign(f, {
       ocean_glevel: 7, ocean_nz: 64, ocean_grid_mode: "bc", ocean_stride: 4, ocean_bgc_stride: 2, h_ml_ocean: 10.0,
-      crm_sfc_tiles: 8, enable_superparam: true, enable_crm_self_distill: true, enable_rad_self_distill: true, crm_distill_stride: 16,
+      crm_sfc_tiles: 4, enable_superparam: true, enable_crm_self_distill: true, enable_rad_self_distill: true, crm_distill_stride: 321,
       enable_nonoro_gwd: true, enable_red_sprites: true,
     });
+    Object.assign(os, { enable_async_teacher_crm: true, async_teacher_stride: 2 });
     showToast(LANG === "ja" ? "解像度プリセット AG4 OG7 (海洋スピンアップ) を適用しました" : "Applied AG4 OG7 (Ocean Spin-up) preset");
   } else if (kind === "gcrm") {
     Object.assign(g, {
@@ -5025,6 +5238,7 @@ function applyScenarioPreset(kind) {
   // Baseline Earth reset so switching out of paleo/exoplanet restores standard geometry
   f.planet_preset = "earth";
   f.use_earth2014 = true;
+  f.use_soil_texture = true;
   f.enable_tidal_lock = false;
   f.omega = 7.292115e-5;
   f.obliquity_deg = 23.459;
@@ -5095,24 +5309,24 @@ function applyScenarioPreset(kind) {
     f.cmip_experiment_id = "lgm"; f.cmip_parent_experiment_id = "piControl";
   } else if (key === "pangaea") {
     set1850Base();
-    f.planet_preset = "pangaea"; f.use_earth2014 = false;
+    f.planet_preset = "pangaea"; f.use_earth2014 = false; f.use_soil_texture = false;
     f.co2_ppmv = 1137.2; f.solar_constant = 1333.0; f.obliquity_deg = 23.44; f.eccentricity = 0.0167;
     f.enable_lulcc = false; f.enable_anthro_aerosols = false; f.enable_anthro_ndep = false; f.enable_volcanic_aerosols = false;
     f.cmip_experiment_id = "pangaea-250Ma"; f.cmip_parent_experiment_id = "no parent";
   } else if (key === "snowball") {
     set1850Base();
-    f.planet_preset = "snowball_earth"; f.solar_constant = 1280.0; f.co2_ppmv = 100.0;
+    f.planet_preset = "snowball_earth"; f.use_soil_texture = false; f.solar_constant = 1280.0; f.co2_ppmv = 100.0;
     f.enable_lulcc = false; f.enable_anthro_aerosols = false; f.enable_anthro_ndep = false;
     f.cmip_experiment_id = "snowball-earth"; f.cmip_parent_experiment_id = "no parent";
   } else if (key === "aquaplanet") {
     set1850Base();
-    f.planet_preset = "aquaplanet"; f.use_earth2014 = false;
+    f.planet_preset = "aquaplanet"; f.use_earth2014 = false; f.use_soil_texture = false;
     f.solar_constant = 1361.0; f.obliquity_deg = 0.0; f.eccentricity = 0.0;
     f.enable_lulcc = false; f.enable_anthro_aerosols = false; f.enable_anthro_ndep = false;
     f.cmip_experiment_id = "aqua"; f.cmip_parent_experiment_id = "no parent";
   } else if (key === "trappist1e") {
     set1850Base();
-    f.planet_preset = "trappist1e"; f.use_earth2014 = false; f.enable_tidal_lock = true;
+    f.planet_preset = "trappist1e"; f.use_earth2014 = false; f.use_soil_texture = false; f.enable_tidal_lock = true;
     f.co2_ppmv = 400.0; f.solar_constant = 900.0; f.omega = 1.19e-5; f.obliquity_deg = 0.0; f.eccentricity = 0.0;
     f.enable_lulcc = false; f.enable_anthro_aerosols = false; f.enable_anthro_ndep = false;
     f.cmip_experiment_id = "trappist1e"; f.cmip_parent_experiment_id = "no parent";
@@ -5933,6 +6147,10 @@ function _applyMonitorFrame(fr) {
   MON.rawWave = fr.wave;
   MON.rawLight = fr.light;
   MON.rawSprite = fr.sprite;
+  MON.rawNationId = fr.nationId || null;
+  MON.rawBorder = fr.border || null;
+  MON.rawUrban = fr.urban || null;
+  MON.rawPopDens = fr.popDens || null;
   MON.rawElves = fr.elves;
   MON.rawBJet = fr.bjet;
   MON.rawGJet = fr.gjet;
@@ -6035,6 +6253,10 @@ function _syncRunStatusAndLog(data) {
       logEl.textContent = nextTxt;
       logEl.scrollTop = logEl.scrollHeight;
     }
+  }
+  if (data.hesm !== undefined) {
+    MON.hesm = data.hesm || null;
+    renderHesmMonitor();
   }
   const csv = data.csv || {};
   if (csv.ts_k && csv.ts_k.length > 0) {
@@ -6147,6 +6369,10 @@ async function fetchMonitorOnce() {
           elves: data.raster.elves_b64 ? b64ToUint8(data.raster.elves_b64) : null,
           bjet: data.raster.bjet_b64 ? b64ToUint8(data.raster.bjet_b64) : null,
           gjet: data.raster.gjet_b64 ? b64ToUint8(data.raster.gjet_b64) : null,
+          nationId: data.raster.nation_id_b64 ? b64ToUint8(data.raster.nation_id_b64) : null,
+          border: data.raster.border_b64 ? b64ToUint8(data.raster.border_b64) : null,
+          urban: data.raster.urban_b64 ? b64ToUint8(data.raster.urban_b64) : null,
+          popDens: data.raster.pop_dens_b64 ? b64ToUint8(data.raster.pop_dens_b64) : null,
           windSpd: data.raster.wind_spd_b64 ? b64ToUint8(data.raster.wind_spd_b64) : null,
           ocnWet: data.raster.ocn_wet_b64 ? b64ToUint8(data.raster.ocn_wet_b64) : null,
           ocnCoast: data.raster.ocn_coast_b64 ? b64ToUint8(data.raster.ocn_coast_b64) : null,
@@ -6476,6 +6702,8 @@ function renderHimawariGlobe(geo, targetCanvasId = "globeHimawari") {
   const useNightIR = document.getElementById("hima-night-ir")?.checked ?? true;
   const useGlint = document.getElementById("hima-glint")?.checked ?? true;
   const useTLE = document.getElementById("hima-tle")?.checked ?? true;
+  const useBorders = document.getElementById("hima-borders")?.checked ?? true;
+  const useUrban = document.getElementById("hima-urban")?.checked ?? true;
   const drawGrid = document.getElementById("globe-grid")?.checked ?? true;
 
   const lon0 = GLOBE_VIEW.lon0;
@@ -6527,6 +6755,9 @@ function renderHimawariGlobe(geo, targetCanvasId = "globeHimawari") {
   const elvesU8 = useTLE ? MON.rawElves : null;
   const bjetU8 = useTLE ? MON.rawBJet : null;
   const gjetU8 = useTLE ? MON.rawGJet : null;
+  const natIdU8 = MON.rawNationId;
+  const borderU8 = useBorders ? MON.rawBorder : null;
+  const urbanU8 = useUrban ? MON.rawUrban : null;
   const twinkleTick = Math.floor(performance.now() / 130);
   const deg2rad = Math.PI / 180.0;
 
@@ -6564,6 +6795,11 @@ function renderHimawariGlobe(geo, targetCanvasId = "globeHimawari") {
         r = 24 * sh; g = 30 * sh; b = 40 * sh;
       }
       if (coast[gIdx] === 1) { r += 48; g += 62; b += 78; }
+      if (borderU8 && borderU8[gIdx] === 1) { r = r * 0.35 + 245 * 0.65; g = g * 0.35 + 190 * 0.65; b = b * 0.35 + 75 * 0.65; }
+      if (urbanU8 && !isWet && st === 1) {
+        const uV = (urbanU8[i00]*w00 + urbanU8[i10]*w10 + urbanU8[i01]*w01 + urbanU8[i11]*w11) / 255.0;
+        if (uV > 0.14) { const gl = Math.pow(uV, 1.3) * 0.95; r = Math.min(255, r + gl * 255); g = Math.min(255, g + gl * 188); b = Math.min(255, b + gl * 78); }
+      }
       if (drawGrid && (Math.abs(geo.latVal[p] % 30) < 0.7 || Math.abs((lon + 360) % 30) < 0.7)) {
         r += 16; g += 24; b += 34;
       }
@@ -6673,6 +6909,15 @@ function renderHimawariGlobe(geo, targetCanvasId = "globeHimawari") {
         sg = sg * (1 - fSnow) + 0.94 * fSnow;
         sb = sb * (1 - fSnow) + 0.97 * fSnow;
       }
+      if (urbanU8) {
+        const uDay = (urbanU8[i00]*w00 + urbanU8[i10]*w10 + urbanU8[i01]*w01 + urbanU8[i11]*w11) / 255.0;
+        if (uDay > 0.18) {
+          const uM = Math.min(0.85, (uDay - 0.18) / 0.82);
+          sr = sr * (1 - 0.60 * uM) + 0.42 * 0.60 * uM;
+          sg = sg * (1 - 0.60 * uM) + 0.39 * 0.60 * uM;
+          sb = sb * (1 - 0.60 * uM) + 0.40 * 0.60 * uM;
+        }
+      }
     }
 
     // 2. Cloud reflectance from LWP & IWP (two-stream reflectance tau/(tau+6.5)) or OLR fallback
@@ -6746,6 +6991,34 @@ function renderHimawariGlobe(geo, targetCanvasId = "globeHimawari") {
         g += sAmp * 22.0;
         b += sAmp * 68.0;
       }
+    }
+
+    if (urbanU8 && !isWet && st === 1) {
+      const uVal = (urbanU8[i00]*w00 + urbanU8[i10]*w10 + urbanU8[i01]*w01 + urbanU8[i11]*w11) / 255.0;
+      if (uVal > 0.14 && mu0 < 0.10) {
+        // Night-side Black Marble anthropogenic city lights attenuated smoothly by thick cloud optical depth
+        const nightVis = Math.min(1.0, (0.10 - mu0) / 0.14) * (1.0 - 0.68 * alphaCld);
+        const glow = Math.pow(uVal, 1.32) * nightVis;
+        r += glow * 255.0;
+        g += glow * 195.0;
+        b += glow * 85.0;
+      } else if (uVal > 0.50 && mu0 >= 0.10) {
+        const dayRing = (uVal - 0.50) * 2.0 * (1.0 - 0.72 * alphaCld) * 0.25;
+        r = r * (1 - dayRing) + 245 * dayRing;
+        g = g * (1 - dayRing) + 190 * dayRing;
+        b = b * (1 - dayRing) + 95 * dayRing;
+      }
+    }
+
+    if (borderU8 && borderU8[gIdx] === 1 && !isWet && st >= 1) {
+      const bVis = (1.0 - 0.45 * alphaCld) * (mu0 > 0.0 ? 0.76 : 0.65);
+      const nCode = natIdU8 ? natIdU8[gIdx] : 0;
+      const br = (nCode % 2 === 0) ? 250.0 : 255.0;
+      const bg = (nCode % 3 === 0) ? 225.0 : 196.0;
+      const bb = 95.0;
+      r = r * (1 - bVis) + br * bVis;
+      g = g * (1 - bVis) + bg * bVis;
+      b = b * (1 - bVis) + bb * bVis;
     }
 
     if (drawGrid && (Math.abs(geo.latVal[p] % 30) < 0.65 || Math.abs((lon + 360) % 30) < 0.65)) {
@@ -8319,8 +8592,17 @@ function bindGlobeInteractions() {
       const stype = MON.rawSurf[idx] === 0 ? (LANG==="ja"?"海洋":"Ocean") : (MON.rawSurf[idx] === 2 ? (LANG==="ja"?"氷床":"IceSheet") : (LANG==="ja"?"陸域":"Land"));
       const ptLbl = LANG === "ja" ? "地点" : "Point";
       const sstTxt = MON.rawSurf[idx] === 0 ? ` | SST: ${sstv.toFixed(1)}°C` : "";
+      let hesmTxt = "";
+      if (MON.rawNationId && MON.rawNationId[idx] < 255) {
+        const nid = MON.rawNationId[idx];
+        const pdStr = MON.rawPopDens ? ` · Pop ${Math.max(0, Math.expm1((MON.rawPopDens[idx] / 255.0) * Math.log1p(5000.0))).toFixed(0)}/km²` : "";
+        const nObj = (MON.hesm && Array.isArray(MON.hesm.nations)) ? MON.hesm.nations.find(n => n.id === nid) : null;
+        const _tb = nObj ? _traitInfo(nObj.cabinet_traits) : null;
+        const nMeta = nObj ? ` (${_tb.label}, W=${(nObj.power_w*100).toFixed(1)}%)` : "";
+        hesmTxt = ` | 🏛️ N#${nid}${nMeta}${pdStr}`;
+      }
       document.getElementById("hover-coords").textContent =
-        `${ptLbl} (${lat.toFixed(1)}°, ${lon.toFixed(1)}°, ${stype}) — T₂: ${t2v.toFixed(1)}°C | OLR: ${irv.toFixed(0)} W/m² | P: ${precipv.toFixed(1)} mm/d${sstTxt} | ${spdLbl}: ${spdv.toFixed(2)} m/s | ${lbl3}: ${v3.toFixed(2)}`;
+        `${ptLbl} (${lat.toFixed(1)}°, ${lon.toFixed(1)}°, ${stype}) — T₂: ${t2v.toFixed(1)}°C | OLR: ${irv.toFixed(0)} W/m² | P: ${precipv.toFixed(1)} mm/d${sstTxt} | ${spdLbl}: ${spdv.toFixed(2)} m/s | ${lbl3}: ${v3.toFixed(2)}${hesmTxt}`;
     });
   });
   window.addEventListener("mouseup", () => { GLOBE_VIEW.dragging = false; GRID_VIEW.dragging = false; });
@@ -8660,6 +8942,8 @@ function renderInlineMd(line) {
   s = s.replace(/\\\((.+?)\\\)/g, (_, m) => stash(`<span class="math-inline">${renderLatexPretty(m)}</span>`));
   s = s.replace(/(^|[^\\])\$([^$\n]+?)\$/g, (_, pre, m) => pre + stash(`<span class="math-inline">${renderLatexPretty(m)}</span>`));
   s = s.replace(/\\\$/g, "$");
+  // 4. Preserve safe inline <sub>/<sup> tags used in GitHub-native READMEs & docs
+  s = s.replace(/<(sub|sup)>([^<]+)<\/\1>/gi, (_, tag, inner) => stash(`<${tag.toLowerCase()}>${escHtml(inner)}</${tag.toLowerCase()}>`));
 
   s = escHtml(s);
   s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -8751,7 +9035,7 @@ function renderMarkdownWithMath(md) {
 
 async function loadDoc(base) {
   CURRENT_DOC_BASE = base || "formulation";
-  ["formulation","configurations","architecture","readme"].forEach(b => {
+  ["formulation","formulation_hesm","configurations","architecture","readme"].forEach(b => {
     const btn = document.getElementById("docbtn-" + b);
     if (btn) btn.className = b === CURRENT_DOC_BASE ? "preset-btn active" : "preset-btn";
   });
@@ -8767,6 +9051,193 @@ async function loadDoc(base) {
   document.getElementById("doc-toc").innerHTML = rendered.toc.map(t =>
     `<a class="toc-link ${t.lvl===3?"h3":""}" onclick="document.getElementById('${t.id}')?.scrollIntoView({behavior:'smooth'})">${escHtml(t.text)}</a>`
   ).join("");
+}
+
+async function fetchHesmStatus() {
+  const el = document.getElementById("hesm-gemma-badge");
+  if (!el) return;
+  try {
+    const r = await fetch("/api/hesm/status");
+    const d = await r.json();
+    if (d.ok) {
+      el.innerHTML = d.is_cached
+        ? `<span class="hesm-pill ok">✓ ${escHtml(d.default_repo)} cached</span>`
+        : `<span class="hesm-pill warn">⏬ ${escHtml(d.default_repo)} (auto-fetch on setup/run)</span>`;
+    }
+  } catch (e) { /* quiet */ }
+}
+
+function syncHesmConfigUI() {
+  const se = STATE.config?.socioecon || {};
+  const en = Boolean(se.enable_socioecon);
+  const gm = String(se.governance_mode || "heuristic");
+  const bg = document.getElementById("btn-hesm-gemma");
+  const bh = document.getElementById("btn-hesm-heur");
+  const bo = document.getElementById("btn-hesm-off");
+  if (bg) bg.classList.toggle("active", en && gm === "local_gemma");
+  if (bh) bh.classList.toggle("active", en && gm !== "local_gemma");
+  if (bo) bo.classList.toggle("active", !en);
+}
+
+function applyHesmPreset(mode) {
+  const se = STATE.config.socioecon || (STATE.config.socioecon = {});
+  const f = STATE.config.forcing || (STATE.config.forcing = {});
+  if (mode === "off") {
+    se.enable_socioecon = false;
+  } else {
+    se.enable_socioecon = true;
+    se.governance_mode = (mode === "local_gemma") ? "local_gemma" : "heuristic";
+    f.enable_ocean_bgc = true;
+    f.enable_ocean_o2_omz = true;
+    f.enable_land_carbon = true;
+    f.enable_land_nitrogen = true;
+    f.enable_bgc_fe_lnox_coupling = true;
+    f.co2_mode = "prognostic";
+    f.enable_prognostic_ch4_n2o = true;
+    f.enable_lulcc = true;
+    f.enable_anthro_aerosols = true;
+    f.enable_anthro_ndep = true;
+  }
+  renderAll();
+  const msg = mode === "off"
+    ? (LANG === "ja" ? "HESM (内生社会経済・AI国家) を OFF にしました" : "Disabled HESM socioeconomics & AI governance")
+    : (LANG === "ja" ? `HESM (${se.governance_mode}) と双方向 C/N/土地利用結合を ON にしました` : `Enabled HESM (${se.governance_mode}) with full C/N/LULCC coupling`);
+  showToast(msg);
+}
+
+function _traitInfo(ct) {
+  const h = Math.max(0, Math.min(1, Number(ct?.horizon ?? 0.45)));
+  const o = Math.max(0, Math.min(1, Number(ct?.openness ?? 0.50)));
+  const r = Math.max(0, Math.min(1, Number(ct?.redistribution ?? 0.45)));
+  const color = `rgb(${Math.round(235 - 165 * h)}, ${Math.round(115 + 115 * o)}, ${Math.round(120 + 125 * r)})`;
+  const label = `H${Math.round(h * 100)}·O${Math.round(o * 100)}·R${Math.round(r * 100)}`;
+  return { h, o, r, color, label };
+}
+
+function renderHesmMonitor() {
+  const card = document.getElementById("hesm-monitor-card");
+  if (!card) return;
+  const h = MON.hesm;
+  const cfgEn = Boolean(STATE.config?.socioecon?.enable_socioecon);
+  if (!h && !cfgEn) {
+    card.style.display = "none";
+    return;
+  }
+  card.style.display = "block";
+  const pillsEl = document.getElementById("hesm-summary-pills");
+  const natEl = document.getElementById("hesm-nations-box");
+  const copEl = document.getElementById("hesm-cop-box");
+  if (!h) {
+    if (pillsEl) pillsEl.innerHTML = `<span class="hesm-pill">${LANG === "ja" ? "HESM 年次テレメトリ待機中..." : "Waiting for HESM telemetry..."}</span>`;
+    if (natEl) natEl.innerHTML = `<div class="sub" style="padding:8px;">${LANG === "ja" ? "シミュレーション開始後に各国データと国境線・都市域が描画されます。" : "National levers, borders, and urban clusters appear once the coupled run outputs live frames."}</div>`;
+    if (copEl) copEl.innerHTML = `<div class="sub" style="padding:8px;">${LANG === "ja" ? "COP 交渉記録を待機中..." : "Waiting for COP summit records..."}</div>`;
+    return;
+  }
+  if (pillsEl) {
+    const cbamCls = h.cbam_active ? "hesm-pill ok" : "hesm-pill";
+    const saiCls = h.sai_deployed_tg_so2_yr > 0.01 ? "hesm-pill warn" : (h.sai_moratorium_active ? "hesm-pill ok" : "hesm-pill");
+    const domW = ((h.dominant_bloc_power_share ?? 0) * 100).toFixed(0);
+    const integPct = ((h.mean_market_integration ?? 0) * 100).toFixed(0);
+    const blocCls = (h.dominant_bloc_power_share ?? 0) >= 0.65 || (h.mean_market_integration ?? 0) >= 0.50 ? "hesm-pill ok" : ((h.global_trust ?? 0.45) < 0.30 ? "hesm-pill warn" : "hesm-pill");
+    pillsEl.innerHTML = [
+      `<span class="hesm-pill">Yr ${h.year ?? 0}</span>`,
+      `<span class="${blocCls}">Top Bloc #${h.dominant_bloc_leader_id ?? 0}: ${domW}% W · Integ ${integPct}% · T=${((h.global_trust ?? 0.45)*100).toFixed(0)}%</span>`,
+      `<span class="hesm-pill ok">${escHtml(String(h.backend_used || h.governance_mode || "heuristic"))}</span>`,
+      `<span class="hesm-pill">Pop ${(h.global_pop_billion ?? 0).toFixed(2)}B (${((h.urban_pop_share ?? 0)*100).toFixed(0)}% urb)</span>`,
+      `<span class="hesm-pill">GDP $${(h.global_gdp_tusd ?? 0).toFixed(1)}T</span>`,
+      `<span class="hesm-pill">CO₂ ${(h.emis_co2_pgc_yr ?? 0).toFixed(2)} PgC/yr</span>`,
+      `<span class="hesm-pill">🔍 Tools ${h.total_tool_calls ?? 0} · Disc ${h.nations_discovered_warming ?? 0}/${h.n_nations ?? 0}</span>`,
+      `<span class="${cbamCls}">CBAM ${((h.cbam_quorum_weight ?? 0)*100).toFixed(0)}% ${h.cbam_active ? "ACTIVE" : "<55%"}</span>`,
+      `<span class="${saiCls}">SAI ${(h.sai_deployed_tg_so2_yr ?? 0).toFixed(2)} Tg (Ban ${((h.sai_ban_weight ?? 0)*100).toFixed(0)}%)</span>`,
+    ].join("");
+  }
+  if (natEl) {
+    const nations = (h.nations || []).slice().sort((a, b) => (b.power_w || 0) - (a.power_w || 0));
+    natEl.innerHTML = nations.map(n => {
+      const tb = _traitInfo(n.cabinet_traits);
+      const pCol = tb.color;
+      const ewRaw = n.power_mix_shares || n.energy_invest_weights || [0.55, 0.22, 0.01, 0.04, 0.18, 0.0];
+      const ew = ewRaw.length === 6 ? ewRaw : [ewRaw[0]||0.4, ewRaw[1]||0.3, (ewRaw[2]||0.2)*0.2, (ewRaw[2]||0.2)*0.35, (ewRaw[2]||0.2)*0.45, ewRaw[3]||0.1];
+      const wPct = ((n.power_w || 0) * 100).toFixed(1);
+      const appPct = ((n.approval || 0) * 100).toFixed(0);
+      const turnBadge = n.turned_over ? `<span class="hesm-pill warn">🔄 Election Turnover</span>` : "";
+      const cbamTag = n.join_cbam ? `<span class="hesm-pill ok">CBAM</span>` : "";
+      const alignTag = (n.align_with_nation_id != null && n.align_with_nation_id >= 0) ? `<span class="hesm-pill ok">Align→#${n.align_with_nation_id} (θ=${((n.policy_alignment_strength||0)*100).toFixed(0)}%)</span>` : "";
+      const bioTag = (n.biofuel_cropland_share || 0) > 0.03 ? `<span class="hesm-pill">Biofuel ${((n.biofuel_cropland_share||0)*100).toFixed(0)}%</span>` : "";
+      const discTag = n.discovered_warming ? `<span class="hesm-pill warn">🌡️ Warming Discovered</span>` : "";
+      const petroTag = (n.oilgas_reserve_pgc || 0) > 25 ? `<span class="hesm-pill" title="Oil/Gas Reserve">🛢️ ${(n.oilgas_reserve_pgc||0).toFixed(0)} PgC</span>` : "";
+      const toolTag = (Array.isArray(n.last_tools_used) && n.last_tools_used.length)
+        ? `<span class="hesm-pill" title="${escHtml(n.last_tools_used.join(", "))}">🔍 ${n.last_tools_used.length}</span>`
+        : "";
+      const thoughtText = n.last_cabinet_memo || n.last_thought_summary || "";
+      const memTag = (n.memory_entries || 0) > 0 ? `<span class="hesm-pill" title="Cabinet journal entries">📝 ${n.memory_entries}</span>` : "";
+      const thoughtLine = thoughtText
+        ? `<div style="color:#cbd5e1; font-size:0.74rem; margin-top:2px; font-style:italic;">${escHtml(thoughtText)}</div>`
+        : "";
+      return `<div class="hesm-nation-card" style="border-left:3px solid ${pCol};">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px; align-items:center;">
+          <div><strong>Nation #${n.id}</strong> <span class="hesm-pill" style="color:${pCol}; border-color:${pCol};" title="Continuous mandate weights: Horizon / Openness / Redistribution">${tb.label}</span> ${cbamTag} ${alignTag} ${bioTag} ${petroTag} ${discTag} ${toolTag} ${memTag} ${turnBadge}</div>
+          <div style="font-family:var(--mono); color:#e2e8f0;">W=${wPct}% | V=${appPct}% | Tar=${((n.import_tariff_rate||0)*100).toFixed(0)}% | Duty=$${(n.carbon_tax_usd_tco2||0).toFixed(0)}</div>
+        </div>
+        <div style="color:#94a3b8; margin-top:3px;">
+          Pop ${(n.pop_million||0).toFixed(1)}M (${(n.pop_growth_pct||0).toFixed(1)}%, Dep65+=${((n.old_age_dep||0)*100).toFixed(0)}%) · GDP $${(n.gdp_tusd||0).toFixed(2)}T (Debt ${((n.debt_to_gdp||0.35)*100).toFixed(0)}%) · Health=${(n.public_health_index||78).toFixed(0)} · Water=${(n.water_security_index||84).toFixed(0)} · Pov=${(n.poverty_rate_pct||28).toFixed(0)}% · Grid=${(n.grid_perf_index||100).toFixed(0)}
+        </div>
+        ${thoughtLine}
+        <div class="hesm-bar-wrap" title="Coal / Oil-Gas / Solar PV / Wind / Hydro / Nuclear-Firm">
+          <div style="width:${(ew[0]*100).toFixed(1)}%; background:#475569;"></div>
+          <div style="width:${(ew[1]*100).toFixed(1)}%; background:#f97316;"></div>
+          <div style="width:${(ew[2]*100).toFixed(1)}%; background:#facc15;"></div>
+          <div style="width:${(ew[3]*100).toFixed(1)}%; background:#38bdf8;"></div>
+          <div style="width:${(ew[4]*100).toFixed(1)}%; background:#0ea5e9;"></div>
+          <div style="width:${(ew[5]*100).toFixed(1)}%; background:#a855f7;"></div>
+        </div>
+      </div>`;
+    }).join("");
+  }
+  if (copEl) {
+    const cs = h.latest_cop_summit;
+    const evs = (h.event_log || []).slice().reverse().slice(0, 6);
+    let html = "";
+    if (cs && Array.isArray(cs.round2) && cs.round2.length > 0) {
+      const r1Map = new Map((cs.round1 || []).map(x => [x.nation_id, x]));
+      const ranked = (cs.ranked_powers && cs.ranked_powers.length) ? cs.ranked_powers : cs.round2.map(x => x.nation_id);
+      const r2ById = new Map(cs.round2.map(x => [x.nation_id, x]));
+      const callersTxt = (Array.isArray(cs.summit_callers) && cs.summit_callers.length)
+        ? ` · Called by #${cs.summit_callers.join(", #")}`
+        : "";
+      const rndTxt = cs.num_rounds ? ` · Rounds 1→${cs.num_rounds}${cs.converged ? " (converged)" : ""}` : "";
+      html += `<div class="hesm-cop-item" style="border-color:rgba(251,191,36,0.4);">
+        <strong>Emergent Summit Year ${cs.year}</strong>
+        <span class="sub" style="margin-left:8px;">Top-W_b superpowers highlighted${escHtml(rndTxt)}${escHtml(callersTxt)}</span>
+      </div>`;
+      for (const nid of ranked) {
+        const r2 = r2ById.get(nid);
+        if (!r2) continue;
+        const r1 = r1Map.get(nid) || r2;
+        const ndcShift = `${((r1.ndc_target_frac||0)*100).toFixed(0)}%→${((r2.ndc_target_frac||0)*100).toFixed(0)}%`;
+        const tcapTag = r2.tariff_cap_pledge != null ? `<span class="hesm-pill">Tar≤${(r2.tariff_cap_pledge*100).toFixed(0)}%</span>` : "";
+        const alignRTag = (r2.align_with_nation_id != null && r2.align_with_nation_id >= 0)
+          ? `<span class="hesm-pill ok">→#${r2.align_with_nation_id} (${((r2.policy_alignment_strength||0)*100).toFixed(0)}%)</span>`
+          : `<span class="hesm-pill">Indep (${((r2.policy_alignment_strength||0)*100).toFixed(0)}%)</span>`;
+        const saiTag = r2.sai_so2_tg_yr > 0.01 ? `<span class="hesm-pill warn">SAI +${r2.sai_so2_tg_yr.toFixed(1)} Tg</span>` : (r2.sai_moratorium_vote ? `<span class="hesm-pill ok">SAI Ban</span>` : "");
+        html += `<div class="hesm-cop-item">
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px;">
+            <span><strong>Nation #${nid}</strong> (W=${((r2.power_w||0)*100).toFixed(1)}%, comp=${((r2.compliance||1)*100).toFixed(0)}%)</span>
+            <span><span class="hesm-pill">NDC ${ndcShift}</span> ${tcapTag} ${alignRTag} ${r2.join_cbam ? '<span class="hesm-pill ok">CBAM</span>' : ''} ${saiTag}</span>
+          </div>
+          <div style="color:#e2e8f0; margin-top:4px; font-style:italic;">“${escHtml(r2.statement || "")}”</div>
+        </div>`;
+      }
+    } else {
+      html += `<div class="sub" style="padding:8px;">${LANG === "ja" ? "COP サミット記録待機中..." : "Waiting for COP summit..."}</div>`;
+    }
+    if (evs.length) {
+      html += `<div class="hesm-cop-item"><strong style="color:#93c5fd;">${LANG==="ja"?"政治イベント履歴":"Governance Event Log"}</strong>` +
+        evs.map(e => `<div style="color:#cbd5e1; margin-top:2px;">Yr ${e.year}: ${escHtml(JSON.stringify(e))}</div>`).join("") +
+        `</div>`;
+    }
+    copEl.innerHTML = html;
+  }
 }
 
 /* --- LIVE TIME SERIES CHART --- */
@@ -9185,6 +9656,8 @@ def get_scvt_preview_payload(glevel: int) -> dict[str, Any]:
 _DOC_FILES: dict[str, Path] = {
     "formulation_ja": _REPO_ROOT / "docs" / "formulation_ja.md",
     "formulation_en": _REPO_ROOT / "docs" / "formulation.md",
+    "formulation_hesm_ja": _REPO_ROOT / "docs" / "formulation_hesm_ja.md",
+    "formulation_hesm_en": _REPO_ROOT / "docs" / "formulation_hesm.md",
     "configurations_ja": _REPO_ROOT / "docs" / "configurations_ja.md",
     "configurations_en": _REPO_ROOT / "docs" / "configurations.md",
     "architecture_ja": _REPO_ROOT / "docs" / "architecture_ja.md",
@@ -9455,6 +9928,21 @@ class ConfigGUIHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/ozone_status":
             self._send_json(get_ozone_status_summary())
+            return
+
+        if parsed.path == "/api/hesm/status":
+            try:
+                from aoba.llm_governance import DEFAULT_GEMMA_REPO_ID, ensure_local_gemma_model
+
+                p = ensure_local_gemma_model("", auto_download=False)
+                self._send_json({
+                    "ok": True,
+                    "default_repo": DEFAULT_GEMMA_REPO_ID,
+                    "is_cached": bool(p is not None),
+                    "cached_path": str(p) if p is not None else "",
+                })
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)})
             return
 
         if parsed.path == "/api/scvt_mesh":
