@@ -215,12 +215,12 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Number of independent MAML land/sea-ice surface tiles per host cell [-] for multi-column CRMs (default 4 = 2x2 square tiles for 24x24 3D CRM; 0 couples 1:1 with crm_ny*crm_nx).",
     },
     "enable_2d_crm_cmt": {
-        "ja": "2D カーテン CRM（crm_ny = 1）におけるドメイン平均対流運動量輸送 (CMT) の有効化（既定 false）。false のときは異方性 2D 非静水圧・回転結合による過大な反勾配運動量輸送を抑制し、MYNN 境界層抵抗・渦擾乱・CRM 上端重力波フラックスはそのまま維持する（3D CRM では常に有効）。",
-        "en": "Enable domain-mean convective momentum transport (CMT) in 2D curtain CRMs (crm_ny = 1; default false). When false, suppresses spurious anisotropic 2D upgradient momentum transport prior to MYNN PBL mixing while retaining MYNN surface stress drag, internal eddy perturbations, and lid gravity-wave fluxes (always active in full 3D CRMs).",
+        "ja": "2D カーテン CRM（crm_ny = 1）におけるドメイン平均対流運動量輸送 (CMT) の有効化（既定 false）。false のときは異方性 2D 非静水圧・回転結合による過大な反勾配運動量輸送を抑制し、MYNN 境界層抵抗・渦擾乱・CRM 上端重力波フラックスはそのまま維持する（ホストを直接駆動する 3D CRM 列では常に有効。疎な 3D 教師プールの OSSP 代理列が駆動するホストには `enable_conv_cmt` を適用する）。",
+        "en": "Enable domain-mean convective momentum transport (CMT) in 2D curtain CRMs (crm_ny = 1; default false). When false, suppresses spurious anisotropic 2D upgradient momentum transport prior to MYNN PBL mixing while retaining MYNN surface stress drag, internal eddy perturbations, and lid gravity-wave fluxes (3D CRM columns that drive the host always keep their resolved CMT; hosts driven by the OSSP student of a sparse 3D teacher pool use `enable_conv_cmt`).",
     },
     "enable_conv_cmt": {
         "ja": "2D カーテン CRM の教師列および OSSP 機械学習代理列（および粗格子非 SP モード）に対し、同一の等方性下勾配対流運動量輸送 (CMT) を統一適用する（既定 true; Gregory et al., 1997; Wu & Yanai, 1994）。対流加熱率 Q_conv と静的安定度から補償下降質量流束 M_c(z) と雲底下線形流入ランプを算出し、列水平運動量および離散運動エネルギー散逸加熱を厳密保存する陰的 3 重対角ソルバで熱帯収束帯の過剰流入シアーを緩和する。",
-        "en": "Enable unified isotropic downgradient convective momentum transport (CMT; default true; Gregory et al., 1997; Wu & Yanai, 1994) applied identically across 2D CRM teacher columns, OSSP ML-student columns, and coarse non-SP host columns. Derives compensating convective mass flux M_c(z) with a sub-cloud linear inflow ramp from diagnosed convective heating Q_conv and solves an implicit tridiagonal system conserving exact column momentum and discrete kinetic-energy dissipation heating.",
+        "en": "Enable unified isotropic downgradient convective momentum transport (CMT; default true; Gregory et al., 1997; Wu & Yanai, 1994) applied identically across 2D CRM teacher columns, OSSP ML-student columns (2D or sparse 3D teacher pool), and coarse non-SP host columns. Derives compensating convective mass flux M_c(z) with a sub-cloud linear inflow ramp from diagnosed convective heating Q_conv and solves an implicit tridiagonal system conserving exact column momentum and discrete kinetic-energy dissipation heating.",
     },
     "cmt_pg_factor": {
         "ja": "等方性対流運動量輸送における積雲内水平圧力傾度減衰係数 C_pg [-]（既定 0.55; Gregory et al., 1997）。乱流粘性係数 K_m,CMT は (1 - C_pg) に比例して減衰する。上げるほど CMT が弱まり、下げるほど対流層シアーの混合が強まる。",
