@@ -3123,7 +3123,7 @@ def _build_monthly_mean_xarray(
         "phi_n": "1", "f_root_alloc": "1",
         "bnf_flux": "kg N m-2 s-1", "n_leach_flux": "kg N m-2 s-1",
         "n_denit_flux": "kg N m-2 s-1", "n_dep_lnox": "kg N m-2 s-1",
-        "aod_ss": "1", "aod_so4": "1", "aod_bc": "1", "aod_oc": "1",
+        "aod_ss": "1", "aod_so4": "1", "aod_bc": "1", "aod_oc": "1", "aod_dust": "1",
         "ccn_aero_m3": "m-3", "dust_col_kgm2": "kg m-2",
         "emis_ss_kgm2s": "kg m-2 s-1", "emis_so4_kgm2s": "kg m-2 s-1",
         **{f"{f}_{sp}_kgm2s": "kg m-2 s-1" for f in ("emis", "drydep", "wetdep") for sp in ("ss", "so4", "bc", "oc", "dust")},
@@ -5512,6 +5512,14 @@ def main() -> None:
                             sample["pb210_col_bq_m2"] = PB210_LAMBDA_S * (m_air_ae * ae_s.q_pb210).sum(dim=0)
                     if getattr(model.atmos, "q_dust", None) is not None:
                         sample["dust_col_kgm2"] = (model.atmos.rho_d * model.atmos.q_dust * model.atmos.dz_c).sum(dim=0)
+                    if getattr(model.atmos, "q_dust_fine", None) is not None and model.atmos.q_dust_coarse is not None:
+                        from aoba.dust import DUST_K_EXT_SW1_COARSE, DUST_K_EXT_SW1_FINE
+
+                        m_du = model.atmos.rho_d * model.atmos.dz_c
+                        sample["aod_dust"] = (
+                            DUST_K_EXT_SW1_FINE * (m_du * torch.clamp(model.atmos.q_dust_fine, min=0.0)).sum(dim=0)
+                            + DUST_K_EXT_SW1_COARSE * (m_du * torch.clamp(model.atmos.q_dust_coarse, min=0.0)).sum(dim=0)
+                        )
                     if getattr(model, "water_isotopes", None) is not None:
                         sample["d18o_precip_permil"] = model.water_isotopes.d18o_precip_permil
                         sample["_d18o_p_wnum"] = sample["precip_mm_day"] * model.water_isotopes.d18o_precip_permil
