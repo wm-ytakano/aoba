@@ -621,7 +621,6 @@ def step_natural_aerosols_column(
         and get_active_gpu_backend(aero.q_ss.device) in ("mps", "cuda")
         and not aero.q_ss.requires_grad
     )
-    bc_col_before = None if use_fused_bc_arg00 else (mass_c_pre * q_bc_pre).sum(dim=0)
     u_st = (
         torch.clamp(u_star_cell, min=0.05)
         if u_star_cell is not None
@@ -728,7 +727,6 @@ def step_natural_aerosols_column(
         aero.inp_bc_3d = inp_bc_out
         return
 
-    assert bc_col_before is not None
     nz_a = int(rho_d.shape[0])
     z_top_l = torch.cumsum(dz_c, dim=0)
     z_bot_l = z_top_l - dz_c
@@ -766,8 +764,9 @@ def step_natural_aerosols_column(
     aero.f_bc_phil = torch.clamp(f_bc_dil + alpha_age_bc * (1.0 - f_bc_dil), 0.0, 1.0)
 
     # Exact column-conserved BC wet+dry deposition flux [kg BC m^-2 s^-1] for snow/sea-ice darkening
-    bc_col_after = (mass_c_pre * torch.clamp(aero.q_bc, min=0.0)).sum(dim=0)
-    aero.dep_bc_kgm2s = torch.clamp((bc_col_before + float(dt) * emis_bc - bc_col_after) / max(float(dt), 1.0), min=0.0)
+    # Summed per layer: the difference of two column sums loses the flux to float32 round-off
+    bc_loss = (mass_c_pre * (q_bc_pre - torch.clamp(aero.q_bc, min=0.0))).sum(dim=0)
+    aero.dep_bc_kgm2s = torch.clamp((bc_loss + float(dt) * emis_bc) / max(float(dt), 1.0), min=0.0)
 
     # Convert 3D aerosol mass concentrations -> ARG00 activated CCN [m^-3] and BC INP enhancement [-].
     # Restrict multimodal ARG00 vapor-competition evaluation to z_bot < 22 km (above 22 km, T < 235 K /
