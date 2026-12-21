@@ -494,6 +494,10 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "EEO 森林からの生物起源揮発性有機化合物 (BVOC) 放出と二次有機エアロゾル (SOA)/CCN 生成を有効化。",
         "en": "Enable terrestrial EEO forest BVOC emissions forming hygroscopic secondary organic aerosols (SOA) and CCN.",
     },
+    "enable_radionuclide_tracers": {
+        "ja": "受動トレーサーの 222Rn と、その壊変で生じる 210Pb を計算する（既定 false、エアロゾルが有効なとき）。Rn は Jacob et al. (1997) の放出（陸 60°S–60°N で 1 atom cm⁻² s⁻¹、海洋と 60–70° の陸で 0.005、凍結時は 1/3）、Pb は硫酸塩と同じ沈着を受け、鉛直輸送と湿性除去の評価に使う。",
+        "en": "Compute passive 222Rn and its decay product 210Pb (default false; needs aerosols). 222Rn uses the Jacob et al. (1997) source (1 atom cm-2 s-1 on land 60S-60N, 0.005 over oceans and land at 60-70 degrees, a third over frozen ground); 210Pb is removed like sulfate. They test vertical transport and wet removal.",
+    },
     "enable_prognostic_ch4_n2o": {
         "ja": "湿地・山火事・土壌・海洋 OMZ からの CH₄ / N₂O 放出と OH・成層圏 UV 消滅を解く温室効果ガス予報を有効化。",
         "en": "Enable prognostic global CH₄ and N₂O budgets balancing natural sources against OH and stratospheric UV sinks.",

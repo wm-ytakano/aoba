@@ -41,14 +41,22 @@ def period(start: str, end: str, years: int, sst: str) -> dict:
             ("output", "end_date"): end, ("output", "years"): years}
 
 
+# Evaluation-only tracers of the G6 runs
+TRACERS = {("forcing", "enable_radionuclide_tracers"): True}
+
 SST_2010 = "era5_sst_sic_200611-201012.npz"
+SST_1990 = "era5_sst_sic_1985-1991.npz"
+# Monthly means follow calendar months only when a run starts on 1 January (otherwise they are 1/12-year windows),
+# so each experiment is a two-month spin-up run and a calendar-year run started from its final restart.
 TARGETS = {
     # Common initial state: three years at G4, then remapped to G6
     "g4_init_200611-200910.toml": (G4_BASE, period("2006-11-01", "2009-11-01", 4, SST_2010)),
-    # Base experiment: two months of spin-up + the year 2010
-    "g6_200911-201012.toml": (G6_BASE, period("2009-11-01", "2011-01-01", 2, SST_2010)),
+    # Base experiment: two months of spin-up, then the year 2010
+    "g6_spinup_200911-200912.toml": (G6_BASE, {**period("2009-11-01", "2010-01-01", 1, SST_2010), **TRACERS}),
+    "g6_2010.toml": (G6_BASE, {**period("2010-01-01", "2011-01-01", 1, SST_2010), **TRACERS}),
     # Independent year for the final check of a candidate (GNIP monthly data)
-    "g6_198911-199012.toml": (G6_BASE, period("1989-11-01", "1991-01-01", 2, "era5_sst_sic_1985-1991.npz")),
+    "g6_spinup_198911-198912.toml": (G6_BASE, {**period("1989-11-01", "1990-01-01", 1, SST_1990), **TRACERS}),
+    "g6_1990.toml": (G6_BASE, {**period("1990-01-01", "1991-01-01", 1, SST_1990), **TRACERS}),
 }
 
 

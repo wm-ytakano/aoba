@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+"""222Rn / 210Pb tracers and the aerosol, dust and 210Pb budget accumulators."""
+
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+
+_SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+import torch
+
+from aoba.aerosols import (
+    BUDGET_FIELDS,
+    PB210_LAMBDA_S,
+    RN222_EMIS_LAND,
+    RN222_EMIS_LOW,
+    RN222_LAMBDA_S,
+    init_natural_aerosol_state,
+    init_radionuclide_tracers,
+    read_budget_means,
+    step_natural_aerosols_column,
+)
+from aoba.coupled_model import AOBAConfig, init_aoba_model, step_aoba_model
+from aoba.dust import dust_two_mode_budget, step_dust_two_mode_column
+from aoba.surface import SURF_ICESHEET, SURF_LAND, SURF_OCEAN
+
+_DEVS = [torch.device("cpu")] + ([torch.device("cuda")] if torch.cuda.is_available() else [])
+
+
+def _column(nz: int = 40, nc: int = 6, dev: torch.device = torch.device("cpu")):
+    dz = torch.full((nz, nc), 300.0, device=dev)
+    z_c = torch.cumsum(dz, dim=0) - 0.5 * dz
+    rho = 1.2 * torch.exp(-z_c / 8500.0)
+    return dz, z_c, rho
+
+
+def _ix(name: str) -> int:
+    return BUDGET_FIELDS.index(name)
+
+
+def _run_aerosols(dev: torch.device, n_steps: int = 24, dt: float = 900.0):
+    """Six columns: ocean/land, with and without rain; returns state, start and end burdens, mean budget fluxes."""
+    nz, nc = 40, 6
+    dz, _, rho = _column(nz, nc, dev)
+    st = torch.tensor([SURF_OCEAN, SURF_OCEAN, SURF_LAND, SURF_LAND, SURF_LAND, SURF_OCEAN], device=dev)
+    pr = torch.tensor([0.0, 3.0e-4, 0.0, 2.0e-4, 1.0e-3, 5.0e-5], device=dev)  # [kg m-2 s-1]
+    one = torch.ones(nc, device=dev)
+    aero = init_natural_aerosol_state(nz, nc, dev)
+    gen = torch.Generator().manual_seed(3)
+    for name in ("q_ss", "q_so4", "q_bc", "q_oc"):
+        setattr(aero, name, (1.0e-9 * torch.rand((nz, nc), generator=gen)).to(dev))
+    m = rho * dz
+    b0 = torch.stack([(m * getattr(aero, f"q_{s}")).sum(0) for s in ("ss", "so4", "bc", "oc")])
+    for _ in range(n_steps):
+        step_natural_aerosols_column(
+            aero, rho, dz, st, 295.0 * one, 9.0 * one, torch.zeros(nc, device=dev), pr, dt=dt,
+            fire_bc_kg_m2s=2.0e-11 * one, fire_oc_kg_m2s=1.0e-10 * one, u_star_cell=0.4 * one,
+            anthro_so4_kg_m2s=3.0e-11 * one, rh_3d=torch.full((nz, nc), 0.7, device=dev),
+        )
+    b1 = torch.stack([(m * getattr(aero, f"q_{s}")).sum(0) for s in ("ss", "so4", "bc", "oc")])
+    assert abs(float(aero.budget_acc_s) - n_steps * dt) < 1.0
+    return aero, b0, b1, read_budget_means(aero), n_steps * dt, pr
+
+
+def test_aerosol_budget_closes_and_splits_dry_and_wet() -> None:
+    """Burden change equals emission minus dry and wet deposition; no rain means no wet removal."""
+    out = {}
+    for dev in _DEVS:
+        aero, b0, b1, mean, t_tot, pr = _run_aerosols(dev)
+        for i, sp in enumerate(("ss", "so4", "bc", "oc")):
+            e, d, w = mean[f"emis_{sp}"], mean[f"drydep_{sp}"], mean[f"wetdep_{sp}"]
+            resid = (b1[i] - b0[i]) - t_tot * (e - d - w)
+            scale = b0[i] + t_tot * (e + d + w)
+            assert float((resid.abs() / scale).max()) < 2.0e-3, (dev, sp, resid, scale)
+            dry_cols = pr == 0.0
+            assert float(w[dry_cols].max()) <= 1.0e-4 * float(d[dry_cols].max()), (dev, sp, w, d)  # float32 round-off
+            assert float(w[4]) > float(w[3]) > 0.0, (dev, sp, w)  # Heavier rain washes out more
+        assert torch.isfinite(aero.budget_acc).all() and float(aero.budget_acc_s) == 0.0  # Reset by the read
+        out[dev.type] = mean
+    if "cuda" in out:
+        for k, v in out["cpu"].items():
+            if k.endswith("_dust") or k.endswith("rn222") or k.endswith("pb210"):
+                continue
+            ref = float(v.abs().max())
+            if ref > 0.0:
+                assert float((v - out["cuda"][k].cpu()).abs().max()) < 2.0e-3 * ref, k
+
+
+def test_dust_budget_closes() -> None:
+    for dev in _DEVS:
+        nz, nc = 40, 3
+        dz, z_c, rho = _column(nz, nc, dev)
+        m = rho * dz
+        qf = torch.zeros((nz, nc), device=dev)
+        qc = torch.zeros((nz, nc), device=dev)
+        pr = torch.tensor([0.0, 2.0e-4, 1.0e-3], device=dev)
+        emit = torch.full((nc,), 2.0e-9, device=dev)
+        acc = torch.zeros((3, nc), device=dev)
+        dt = 900.0
+        for _ in range(48):
+            qf1, qc1, _ = step_dust_two_mode_column(qf, qc, rho, dz, z_c, emit, pr, torch.full((nc,), 0.5, device=dev), dt)
+            acc += dt * dust_two_mode_budget(qf, qc, qf1, qc1, rho, dz, emit, pr, dt)
+            qf, qc = qf1, qc1
+        burden = (m * (qf + qc)).sum(0)
+        resid = burden - (acc[0] - acc[1] - acc[2])
+        assert float((resid.abs() / acc[0]).max()) < 2.0e-3, (dev, resid, acc)
+        assert float(acc[2, 0]) < 1.0e-4 * float(acc[1, 0])  # No rain, no wet deposition (float32 round-off)
+        assert float(acc[2, 2]) > float(acc[2, 1]) > 0.0
+
+
+def _rn_aero(dev: torch.device, lat_deg: list[float]):
+    nz, nc = 40, len(lat_deg)
+    aero = init_natural_aerosol_state(nz, nc, dev)
+    init_radionuclide_tracers(aero, torch.deg2rad(torch.tensor(lat_deg, device=dev)))
+    return aero
+
+
+def test_radon_source_follows_jacob_1997() -> None:
+    lat = [10.0, 10.0, 65.0, 75.0, 10.0, 10.0, -80.0]
+    st = torch.tensor([SURF_LAND, SURF_LAND, SURF_LAND, SURF_LAND, SURF_OCEAN, SURF_OCEAN, SURF_ICESHEET])
+    t_air = torch.tensor([290.0, 260.0, 280.0, 280.0, 290.0, 290.0, 240.0])
+    f_ice = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0])
+    aero = _rn_aero(torch.device("cpu"), lat)
+    dz, _, rho = _column(40, len(lat))
+    from aoba.aerosols import step_radionuclides_column
+
+    emis, _, _ = step_radionuclides_column(
+        aero, rho, dz, st, f_ice, t_air, torch.zeros(len(lat)), torch.full((len(lat),), 0.3), 600.0
+    )
+    want = [RN222_EMIS_LAND, RN222_EMIS_LAND / 3.0, RN222_EMIS_LOW, 0.0, RN222_EMIS_LOW, 0.5 * RN222_EMIS_LOW, 0.0]
+    assert torch.allclose(emis, torch.tensor(want), rtol=1.0e-6), emis
+
+
+def test_radon_and_lead_conserve_atoms() -> None:
+    """Without advection, 222Rn + 210Pb atoms = emitted - deposited; 222Rn approaches E / lambda."""
+    for dev in _DEVS:
+        nc = 3
+        aero = _rn_aero(dev, [20.0] * nc)
+        dz, _, rho = _column(40, nc, dev)
+        m = rho * dz
+        st = torch.full((nc,), SURF_LAND, device=dev)
+        one = torch.ones(nc, device=dev)
+        pr = torch.tensor([0.0, 1.0e-5, 1.0e-4], device=dev)
+        dt, n = 3600.0, 24 * 30
+        for _ in range(n):
+            step_natural_aerosols_column(
+                aero, rho, dz, st, 295.0 * one, 5.0 * one, 0.0 * one, pr, dt=dt, u_star_cell=0.4 * one,
+                temp_3d=torch.full((40, nc), 290.0, device=dev), enable_natural_sources=False,
+            )
+        acc = aero.budget_acc
+        emitted, dep = acc[_ix("emis_rn222")], acc[_ix("drydep_pb210")] + acc[_ix("wetdep_pb210")]
+        rn, pb = (m * aero.q_rn222).sum(0), (m * aero.q_pb210).sum(0)
+        # 222Rn that decayed is 210Pb; 210Pb decay over a month is 6e-5 of it
+        resid = (rn + pb) - (emitted - dep)
+        assert float((resid.abs() / emitted).max()) < 2.0e-3, (dev, resid / emitted)
+        e_rn = RN222_EMIS_LAND / RN222_LAMBDA_S * (1.0 - math.exp(-RN222_LAMBDA_S * n * dt))
+        assert float(((rn - e_rn).abs() / e_rn).max()) < 5.0e-3, (dev, rn, e_rn)
+        assert float(pb[2]) < float(pb[1]) < float(pb[0])  # Rain removes 210Pb
+        assert PB210_LAMBDA_S < 1.0e-9
+
+
+def test_coupled_radionuclides_are_advected_and_conserved() -> None:
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cfg = AOBAConfig(
+        glevel=3, nz=18, z_top=48000.0, z_sponge_base=36000.0, dt_host=720.0, crm_nx=1, crm_ny=1,
+        enable_natural_aerosols=True, enable_radionuclide_tracers=True,
+    )
+    model = init_aoba_model(cfg, device=dev)
+    for _ in range(6):
+        step_aoba_model(model)
+    ae = model.aerosols
+    assert ae is not None and ae.q_rn222 is not None and ae.q_pb210 is not None
+    assert torch.isfinite(ae.q_rn222).all() and torch.isfinite(ae.q_pb210).all()
+    area = model.mesh.area_cell
+    m = model.atmos.rho_d * model.atmos.dz_c
+    inv = float(((m * (ae.q_rn222 + ae.q_pb210)).sum(0) * area).sum())
+    acc = ae.budget_acc
+    emitted = float((acc[_ix("emis_rn222")] * area).sum())
+    dep = float(((acc[_ix("drydep_pb210")] + acc[_ix("wetdep_pb210")]) * area).sum())
+    assert emitted > 0.0
+    assert abs(inv - (emitted - dep)) < 0.02 * emitted, (inv, emitted, dep)
+    land = model.sfc.surf_type == SURF_LAND
+    assert float(ae.q_rn222[0][land].mean()) > 20.0 * float(ae.q_rn222[0][~land].mean())
+    assert float(ae.q_rn222[3:].max()) > 0.0  # Mixed and advected above the surface layers
