@@ -3541,7 +3541,7 @@ Q_s &= 2.61\frac{\rho u_{*,s}^3}{g}\left(1 - \frac{u_{*,t}}{u_{*,s}}\right)\left
 \end{aligned} \tag{10.3}
 $$
 
-大気柱内では、CLM5 3 対数正規発生源分布（Table 31.1）に基づき全放出量 $F_{\mathrm{dust}}$ を独立に SCVT FCT 移流される微細モード $q_{\mathrm{dust,fine}}$（$0.1\text{–}2.5\ \mathrm{\mu m}$、放出比 $f_{\mathrm{fine}} = 0.208$）と粗大モード $q_{\mathrm{dust,coarse}}$（$2.5\text{–}10\ \mathrm{\mu m}$、放出比 $f_{\mathrm{coarse}} = 0.792$）へ分離する（表 10.2）。各モードは融合 GPU カーネル `dust_column_col` により最下層注入、最下 10 層にわたる乾燥突風境界層混合（高摩擦速度・無降水時に $h_{\mathrm{PBL}} = 1200(1 + g_{\mathrm{dry}})$ が $1.2\ \mathrm{km}$ から $2.4\ \mathrm{km}$ へ深化）、トップダウン陰的重力沈降および地表面乾性沈着、ならびに対流圏（$z < 14\ \mathrm{km}$）限定指数湿性洗浄で積分される：
+大気柱内では、CLM5 3 対数正規発生源分布（Table 31.1）に基づき全放出量 $F_{\mathrm{dust}}$ を独立に SCVT FCT 移流される微細モード $q_{\mathrm{dust,fine}}$（$0.1\text{–}2.5\ \mathrm{\mu m}$、放出比 $f_{\mathrm{fine}} = 0.208$）と粗大モード $q_{\mathrm{dust,coarse}}$（$2.5\text{–}10\ \mathrm{\mu m}$、放出比 $f_{\mathrm{coarse}} = 0.792$）へ分離する（表 10.2）。各モードは融合 GPU カーネル `dust_column_col` により最下層注入、$h_{\mathrm{PBL}}$ 以下の全界面にわたる乾燥突風境界層の陰的（三重対角）混合（高摩擦速度・無降水時に $h_{\mathrm{PBL}} = 1200(1 + g_{\mathrm{dry}})$ が $1.2\ \mathrm{km}$ から $2.4\ \mathrm{km}$ へ深化）、トップダウン陰的重力沈降および地表面乾性沈着、ならびに対流圏（$z < 14\ \mathrm{km}$）限定指数湿性洗浄で積分される：
 
 $$
 \begin{aligned}
@@ -3559,7 +3559,7 @@ $$
 
 ### 10.4 自然・人為起源エアロゾル・光学特性・反応性窒素沈着 (`src/aoba/aerosols.py`, `src/aoba/anthro_aerosols.py`)
 
-4 種の 3D エアロゾルトレーサ（$q_{\mathrm{ss}}, q_{\mathrm{so4}}, q_{\mathrm{bc}}, q_{\mathrm{oc}}$）は SCVT FCT 移流および 4 種融合 GPU カーネル `natural_aerosol_4sp_col` で更新される。海塩放出 $F_{\mathrm{ss}}$（Jaeglé et al., 2011; Gong, 2003）、海洋 DMS 由来の非海塩硫酸塩放出 $F_{\mathrm{SO_4}}$（Kloster et al., 2006; Wanninkhof, 2014; Quinn et al., 2017; FlexPFT 有効時は表層クロロフィル $\mathrm{Chl}_0$ から海水 $[\mathrm{DMS}]_w$ を診断し、粒子変換収率 $Y_{\mathrm{SO_4}} = 0.75$、有効風速 $U_{\mathrm{eff}} = \sqrt{u_{10}^2 + 1.2^2}$、$M_{\mathrm{SO_4}} = 0.09606\ \mathrm{kg\ mol^{-1}}$ を適用）、および森林 BVOC 由来の二次有機エアロゾル放出 $F_{\mathrm{SOA}}$（Guenther et al., 2012; Hallquist et al., 2009; OC プールへ合算）は次式で与えられる：
+4 種の 3D エアロゾルトレーサ（$q_{\mathrm{ss}}, q_{\mathrm{so4}}, q_{\mathrm{bc}}, q_{\mathrm{oc}}$）は SCVT FCT 移流および 4 種融合 GPU カーネル `natural_aerosol_4sp_col` で更新される。境界層混合は、高度 $1200\ \mathrm{m}$ 以下の全界面で $K_z = 0.4\,u_* z(1 - z/1200\ \mathrm{m})^2$ による鉛直拡散を陰的（三重対角）に解くため、混合の深さと強さは層の厚さに依存しない。海塩放出 $F_{\mathrm{ss}}$（Jaeglé et al., 2011; Gong, 2003）、海洋 DMS 由来の非海塩硫酸塩放出 $F_{\mathrm{SO_4}}$（Kloster et al., 2006; Wanninkhof, 2014; Quinn et al., 2017; FlexPFT 有効時は表層クロロフィル $\mathrm{Chl}_0$ から海水 $[\mathrm{DMS}]_w$ を診断し、粒子変換収率 $Y_{\mathrm{SO_4}} = 0.75$、有効風速 $U_{\mathrm{eff}} = \sqrt{u_{10}^2 + 1.2^2}$、$M_{\mathrm{SO_4}} = 0.09606\ \mathrm{kg\ mol^{-1}}$ を適用）、および森林 BVOC 由来の二次有機エアロゾル放出 $F_{\mathrm{SOA}}$（Guenther et al., 2012; Hallquist et al., 2009; OC プールへ合算）は次式で与えられる：
 
 $$
 \begin{aligned}
