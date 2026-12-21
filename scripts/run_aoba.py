@@ -3012,6 +3012,81 @@ _SUBGRID_2D_UNITS: dict[str, str] = {
 }
 
 
+_OUTPUT_VAR_WARNED: set[tuple[str, str]] = set()
+
+
+def _parse_output_var_list(spec: str) -> list[str]:
+    """Parse a comma-separated `[output].*_vars` string into variable names (empty -> no filtering)."""
+    return [v.strip() for v in str(spec or "").split(",") if v.strip()]
+
+
+def _filter_output_vars(ds: xr.Dataset, keep: list[str], stream: str, warn: bool = True) -> xr.Dataset | None:
+    """Keep only `keep` among time-dependent data variables.
+
+    Coordinates and static (no `time` dim) variables such as mesh/topography metadata are always retained.
+    Returns `ds` unchanged when `keep` is empty, and `None` when no requested time-dependent variable exists
+    in `ds` so the caller can skip writing an empty store. Requested names missing from `ds` are warned once.
+    """
+    if not keep:
+        return ds
+    timed = [v for v in ds.data_vars if "time" in ds[v].dims]
+    for name in keep:
+        if warn and name not in timed and (stream, name) not in _OUTPUT_VAR_WARNED:
+            _OUTPUT_VAR_WARNED.add((stream, name))
+            print(f"[AOBA OUTPUT] {stream}: requested variable '{name}' not in this stream; ignored", flush=True)
+    drop = [v for v in timed if v not in keep]
+    if len(drop) == len(timed):
+        return None
+    return ds.drop_vars(drop)
+
+
+def _append_filtered(ds: xr.Dataset, store: Path, keep: list[str], stream: str, warn: bool = True) -> None:
+    """`append_zarr` after applying the `[output].*_vars` keep-list for `stream`."""
+    ds_f = _filter_output_vars(ds, keep, stream, warn=warn)
+    if ds_f is not None:
+        append_zarr(ds_f, store)
+
+
+# `daily.zarr` fields: name -> (units, grid, long_name). grid "atm" = atmosphere cells, "ocn" = OGCM cells.
+_DAILY_MEAN_FIELDS: dict[str, tuple[str, str, str]] = {
+    "sst": ("K", "atm", "Sea surface temperature seen by the atmosphere (t_ocean_ml); NaN over land"),
+    "ocn_sst": ("K", "ocn", "OGCM top-level potential temperature; NaN over dry cells"),
+    "prw": ("kg m-2", "atm", "Column water vapour"),
+    "olr": ("W m-2", "atm", "Outgoing longwave radiation at TOA"),
+    "asr": ("W m-2", "atm", "Absorbed shortwave radiation"),
+    "precip_mm_day": ("mm day-1", "atm", "Total precipitation rate"),
+    "t2_k": ("K", "atm", "Near-surface air temperature (diagnostic blend of skin and lowest level)"),
+    "ts": ("K", "atm", "Surface skin temperature (ocean mixed layer or canopy)"),
+}
+
+
+def _build_daily_mean_xarray(model: AOBAState, times_days: list[float], buf: dict[str, np.ndarray]) -> xr.Dataset:
+    """Package daily-mean 2D fields (time-centred on each day) into a CF/UGRID Zarr Dataset."""
+    mesh = model.mesh
+    ocn_mesh = model.ocn_mesh if model.ocn_mesh is not None else None
+    ocn_dim = "n_cell_ocn" if ocn_mesh is not None else "n_cell"
+    data_vars: dict[str, Any] = {}
+    for k, arr in buf.items():
+        units, grid, long_name = _DAILY_MEAN_FIELDS[k]
+        dim = ocn_dim if grid == "ocn" else "n_cell"
+        data_vars[k] = (("time", dim), arr.astype(np.float32), {"units": units, "long_name": long_name, "cell_methods": "time: mean (interval: 1 day)"})
+    t_origin = f"days since {getattr(model.cfg, 'start_date', '2000-03-20') or '2000-03-20'} 00:00:00"
+    cal_cf = getattr(model.calendar, "cf_calendar", "proleptic_gregorian")
+    coords: dict[str, Any] = {
+        "time": ("time", np.asarray(times_days, dtype=np.float64), {"units": t_origin, "calendar": cal_cf}),
+        "lat_cell": ("n_cell", np.rad2deg(mesh.lat_cell.detach().cpu().numpy()).astype(np.float32), {"units": "degrees_north"}),
+        "lon_cell": ("n_cell", np.rad2deg(mesh.lon_cell.detach().cpu().numpy()).astype(np.float32), {"units": "degrees_east"}),
+    }
+    if ocn_mesh is not None and any(_DAILY_MEAN_FIELDS[k][1] == "ocn" for k in buf):
+        coords["lat_cell_ocn"] = ("n_cell_ocn", np.rad2deg(ocn_mesh.lat_cell.detach().cpu().numpy()).astype(np.float32), {"units": "degrees_north"})
+        coords["lon_cell_ocn"] = ("n_cell_ocn", np.rad2deg(ocn_mesh.lon_cell.detach().cpu().numpy()).astype(np.float32), {"units": "degrees_east"})
+    return xr.Dataset(
+        data_vars=data_vars,
+        coords=coords,
+        attrs={"Conventions": "CF-1.11 UGRID-1.0", "glevel": model.cfg.glevel, "co2_ppmv": model.cfg.co2_ppmv},
+    )
+
+
 def _build_monthly_mean_xarray(
     model: AOBAState,
     sums: dict[str, torch.Tensor],
@@ -4598,6 +4673,33 @@ def main() -> None:
     )
 
     steps_per_day = max(int(round(C.SECONDS_PER_DAY / cfg.dt_host)), 1)
+    keep_vars_monthly = _parse_output_var_list(getattr(out_cfg, "monthly_mean_vars", ""))
+    keep_vars_snapshots = _parse_output_var_list(getattr(out_cfg, "snapshots_vars", ""))
+    keep_vars_highfreq = _parse_output_var_list(getattr(out_cfg, "highfreq_vars", ""))
+    keep_vars_cmip7 = _parse_output_var_list(getattr(out_cfg, "cmip7_vars", ""))
+    for _stream, _keep in (
+        ("monthly", keep_vars_monthly),
+        ("snapshots", keep_vars_snapshots),
+        ("highfreq/zonal_waves", keep_vars_highfreq),
+        ("cmip7_monthly", keep_vars_cmip7),
+    ):
+        if _keep:
+            print(f"[AOBA OUTPUT] {_stream}: keeping {len(_keep)} variable(s): {', '.join(_keep)}", flush=True)
+    dm_enabled = bool(getattr(out_cfg, "daily_mean_enabled", False))
+    dm_vars: list[str] = []
+    if dm_enabled:
+        for _k in _parse_output_var_list(getattr(out_cfg, "daily_mean_vars", "")):
+            if _k not in _DAILY_MEAN_FIELDS:
+                print(f"[AOBA OUTPUT] daily: unknown field '{_k}' (choose from {', '.join(_DAILY_MEAN_FIELDS)}); ignored", flush=True)
+            elif _DAILY_MEAN_FIELDS[_k][1] == "ocn" and model.ogcm is None:
+                print(f"[AOBA OUTPUT] daily: '{_k}' needs the OGCM; ignored", flush=True)
+            elif _k not in dm_vars:
+                dm_vars.append(_k)
+        dm_enabled = bool(dm_vars)
+        if dm_enabled:
+            print(f"[AOBA OUTPUT] daily: writing daily means of {len(dm_vars)} field(s): {', '.join(dm_vars)}", flush=True)
+    dm_atm_ocean = (model.mesh.surf_type == SURF_OCEAN) if dm_enabled else None
+    dm_ocn_wet = (model.ogcm.wet_c[0] > 0) if (dm_enabled and model.ogcm is not None) else None
     end_days_limit = model.calendar.days_until(getattr(out_cfg, "end_date", ""))
     max_total_steps = (end_days_limit * steps_per_day) if (end_days_limit is not None and args.years is None) else None
     if end_days_limit is not None and args.years is None:
@@ -4781,13 +4883,16 @@ def main() -> None:
                             [torch.stack([hf_buf_up[k][i] for i in keep_hf], dim=0) for k in bup_keys], dim=0
                         ).detach().cpu().numpy().astype(np.float32)
                         bup_hf = {k: list(bup_arr[ki]) for ki, k in enumerate(bup_keys)}
-                append_zarr(
+                _append_filtered(
                     _align_ds_to_root_mesh(
                         _build_highfreq_xarray(model, t_hf, b2_hf, bup_hf, hf_z_km, hf_k_np),
                         zarr_atm_out_idx,
                         zarr_ocn_out_idx,
                     ),
                     highfreq_zarr,
+                    keep_vars_highfreq,
+                    "highfreq",
+                    warn=False,
                 )
             if zw_buf:
                 keep_zw = _filter_unseen_indices(zonal_waves_zarr, hf_times)
@@ -4800,9 +4905,12 @@ def main() -> None:
                             [torch.stack([zw_buf[k][i] for i in keep_zw], dim=0) for k in zw_keys], dim=0
                         ).detach().cpu().numpy().astype(np.float32)
                         b_zw = {k: list(zw_arr[ki]) for ki, k in enumerate(zw_keys)}
-                    append_zarr(
+                    _append_filtered(
                         _build_zonal_waves_xarray(model, t_zw, b_zw, zm_lat_deg),
                         zonal_waves_zarr,
+                        keep_vars_highfreq,
+                        "zonal_waves",
+                        warn=False,
                     )
             hf_times.clear()
             for v in hf_buf_2d.values():
@@ -4811,6 +4919,32 @@ def main() -> None:
                 v.clear()
             for v in zw_buf.values():
                 v.clear()
+
+        daily_zarr = (out_root / "daily.zarr") if single_partition else (y_dir / "daily.zarr")
+        dm_sums: dict[str, torch.Tensor] = {}
+        dm_cnt = 0
+        dm_times: list[float] = []
+        dm_buf: dict[str, list[torch.Tensor]] = {k: [] for k in dm_vars}
+
+        def _flush_daily_mean_buffers() -> None:
+            if not dm_enabled or not dm_times:
+                return
+            keep_dm = _filter_unseen_indices(daily_zarr, dm_times)
+            if keep_dm:
+                arrs = {
+                    k: torch.stack([dm_buf[k][i] for i in keep_dm], dim=0).detach().cpu().numpy()
+                    for k in dm_vars
+                }
+                append_zarr(
+                    _align_ds_to_root_mesh(
+                        _build_daily_mean_xarray(model, [dm_times[i] for i in keep_dm], arrs), zarr_atm_out_idx, zarr_ocn_out_idx
+                    ),
+                    daily_zarr,
+                )
+            dm_times.clear()
+            for v in dm_buf.values():
+                v.clear()
+
         t_hr0 = time.perf_counter()
         m_idx = resume_m_idx if is_mid_resume else 0
         m_sums: dict[str, torch.Tensor] = resume_m_sums if is_mid_resume else {}
@@ -4990,6 +5124,31 @@ def main() -> None:
                 hr_t2_sum += t2_inst
                 hr_precip_sum += precip_inst
                 hr_olr_sum += olr_inst
+            if dm_enabled:
+                for k_dm in dm_vars:
+                    if k_dm == "sst":
+                        v_dm = torch.where(dm_atm_ocean, model.sfc.t_ocean_ml, torch.full_like(model.sfc.t_ocean_ml, float("nan")))
+                    elif k_dm == "ocn_sst":
+                        t0_dm = model.ogcm.temp[0]
+                        v_dm = torch.where(dm_ocn_wet, t0_dm, torch.full_like(t0_dm, float("nan")))
+                    elif k_dm == "prw":
+                        v_dm = (model.atmos.rho_d * model.atmos.q_v * model.atmos.dz_c).sum(dim=0)
+                    elif k_dm == "olr":
+                        v_dm = olr_inst
+                    elif k_dm == "asr":
+                        v_dm = model.rad_cache.get("asr", torch.zeros_like(olr_inst))
+                    elif k_dm == "precip_mm_day":
+                        v_dm = precip_inst
+                    elif k_dm == "t2_k":
+                        v_dm = t2_inst
+                    else:  # "ts"
+                        v_dm = t_sfc_p
+                    v_dm = v_dm.detach().to(torch.float32)
+                    if k_dm in dm_sums:
+                        dm_sums[k_dm] += v_dm
+                    else:
+                        dm_sums[k_dm] = v_dm.clone()
+                dm_cnt += 1
             if daily_2d_enabled:
                 if day_t2_2d_sum is None:
                     day_t2_2d_sum = t2_inst.detach().clone()
@@ -5454,6 +5613,16 @@ def main() -> None:
                     if len(shadow_csv_buf) >= 16 or step_in_yr == 1 or step_in_yr == steps_per_year:
                         _flush_shadow_csv()
 
+            if dm_enabled and dm_cnt > 0 and (step_in_yr % steps_per_day == 0 or step_in_yr == steps_per_year):
+                inv_dm = 1.0 / float(dm_cnt)
+                dm_times.append(float(model.sim_time_sec / C.SECONDS_PER_DAY) - 0.5 * dm_cnt * cfg.dt_host / C.SECONDS_PER_DAY)
+                for k_dm in dm_vars:
+                    dm_buf[k_dm].append((dm_sums[k_dm] * inv_dm).to(m_sums_dev))
+                dm_sums = {}
+                dm_cnt = 0
+                if len(dm_times) >= 31:
+                    _flush_daily_mean_buffers()
+
             if step_in_yr % csv_stride_steps == 0 or step_in_yr == steps_per_year:
                 synchronize_device(dev)
                 wall_day = time.perf_counter() - t_day0
@@ -5630,7 +5799,7 @@ def main() -> None:
                                 **inland_isotope_means(mon_esm_sums, mon_esm_cnt),
                             }.items():
                                 m_sums[_dst_k] = (_v * float(m_cnt)).detach().to(m_sums_dev)
-                    append_zarr(
+                    _append_filtered(
                         _align_ds_to_root_mesh(
                             _build_monthly_mean_xarray(
                                 model,
@@ -5644,6 +5813,8 @@ def main() -> None:
                             zarr_ocn_out_idx,
                         ),
                         monthly_zarr,
+                        keep_vars_monthly,
+                        "monthly",
                     )
                 # Log monthly coupled + 3D OGCM spin-up monitoring metrics
                 inv_m = 1.0 / float(max(mon_cnt, 1))
@@ -5897,9 +6068,9 @@ def main() -> None:
                 mon_esm_sums.clear()
                 mon_esm_cnt = 0
                 if cmip7_acc is not None and cmip7_acc.sample_count > 0:
-                    append_zarr(
+                    _append_filtered(
                         _align_ds_to_root_mesh(cmip7_acc.to_xarray(model), zarr_atm_out_idx, zarr_ocn_out_idx),
-                        cmip7_zarr,
+                        cmip7_zarr, keep_vars_cmip7, "cmip7_monthly",
                     )
                     cmip7_acc.reset()
                 if getattr(model, "crm_distill", None) is not None or getattr(model, "rad_distill", None) is not None:
@@ -5923,6 +6094,7 @@ def main() -> None:
                 m_cnt = 0
                 m_idx += 1
                 _flush_highfreq_buffers()
+                _flush_daily_mean_buffers()
                 _flush_shadow_csv()
 
             if out_cfg.snapshots_enabled and step_in_yr in snap_steps:
@@ -5931,7 +6103,7 @@ def main() -> None:
                     or out_cfg.snapshots_include_3d
                     or out_cfg.snapshots_include_subgrid_2d
                 ):
-                    append_zarr(
+                    _append_filtered(
                         _align_ds_to_root_mesh(
                             export_aoba_snapshot_xarray(
                                 model,
@@ -5943,10 +6115,13 @@ def main() -> None:
                             zarr_ocn_out_idx,
                         ),
                         snap_zarr,
+                        keep_vars_snapshots,
+                        "snapshots",
                     )
 
             def _write_mid_restart() -> Path:
                 _flush_highfreq_buffers()
+                _flush_daily_mean_buffers()
                 _flush_shadow_csv()
                 _flush_live_preview_writer()
                 mid_p = y_dir / "restart_mid.pt"
@@ -5996,6 +6171,7 @@ def main() -> None:
                 break
 
         _flush_highfreq_buffers()
+        _flush_daily_mean_buffers()
         _flush_shadow_csv()
         _flush_live_preview_writer()
         if getattr(model, "socioecon", None) is not None and int(getattr(model.socioecon, "n_nations", 0)) > 0:

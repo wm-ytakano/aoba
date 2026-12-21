@@ -430,6 +430,26 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "ocean_mode='prescribed_sst'（AGCM モード）時に外洋域の海面水温へ一律に加算する摂動量 [K]（既定 0.0 K）。例: +4.0 で CMIP AMIP+4K 温暖化実験、海氷域および融点は自動保護される。",
         "en": "Uniform open-ocean SST perturbation [K] added in ocean_mode='prescribed_sst' (AGCM/AMIP mode; default 0.0 K). Positive values (e.g., +4.0) configure uniform-warming AMIP+4K sensitivity experiments while freezing point/sea-ice bounds remain protected.",
     },
+    "enable_era5_nudging": {
+        "ja": "大規模場の風と気温を ERA5 へ緩和する（同位体「再解析」実験用。IsoGSM, Yoshimura et al., 2008 と同じく水蒸気・雲・同位体は寄せない）。カレンダーは gregorian、ocean_mode='prescribed_sst' と amip_sst_path に ERA5 の日平均 SST・海氷 NPZ を組み合わせて使う。",
+        "en": "Relax large-scale winds and temperature toward ERA5 (isotope 'reanalysis' runs; as in IsoGSM, Yoshimura et al., 2008, humidity, clouds and isotopes are not nudged). Needs calendar_type='gregorian'; combine with ocean_mode='prescribed_sst' and an ERA5 daily SST/sea-ice NPZ as amip_sst_path.",
+    },
+    "nudging_data_dir": {
+        "ja": "scripts/fetch_era5_nudging.py が作る ARCO-ERA5 1.5° のローカルミラーのディレクトリ。",
+        "en": "Directory of the local ARCO-ERA5 1.5-degree mirror written by scripts/fetch_era5_nudging.py.",
+    },
+    "nudging_tau_hours": {
+        "ja": "ナッジングの緩和時定数 [h]（既定 1.0）。IsoGSM の毎ステップ重み 0.9 は時間ステップの約 2 倍の時定数に相当する。",
+        "en": "Nudging relaxation time scale [h] (default 1.0). IsoGSM's per-step weight 0.9 corresponds to about twice its time step.",
+    },
+    "nudging_scale_km": {
+        "ja": "これより長い波長だけを寄せる [km]（既定 1000、Yoshimura et al., 2008）。球面調和関数の全波数 n <= 2πR/L で切り、格子が解像する範囲に制限する。",
+        "en": "Only wavelengths longer than this are nudged [km] (default 1000, Yoshimura et al., 2008): spherical harmonics of total wavenumber n <= 2 pi R / L, limited to what the mesh resolves.",
+    },
+    "nudging_vars": {
+        "ja": "寄せる変数（u, v, t のカンマ区切り。既定 \"u,v,t\"）。",
+        "en": "Nudged fields, comma-separated from u, v, t (default \"u,v,t\").",
+    },
     "ogcm_forcing_path": {
         "ja": "ocean_mode='ogcm_only'（OGCM 海洋単体モード）時に海上大気境界外力（気温・比湿・10m風・下向き短波/長波放射・降水・河川流出・参照SSS）を読み込む AOBA ラン出力ディレクトリ/monthly.zarr または月別 NPZ パス。空欄時は地図不要の解析的季節大気外力を使用。",
         "en": "Surface atmospheric boundary forcing source (AOBA run directory/monthly.zarr or gridded monthly NPZ providing air temperature, specific humidity, 10 m winds, downward SW/LW radiation, precipitation, runoff, and reference SSS) for ocean_mode='ogcm_only'. Blank uses map-free analytic seasonal forcing.",
@@ -690,6 +710,14 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "`daily_global.csv` の出力時間間隔 [日]（既定 1.0 日）。",
         "en": "Output cadence [days] for `daily_global.csv` (default 1.0 day).",
     },
+    "daily_mean_enabled": {
+        "ja": "選んだ 2D 場の格子ごとの日平均を `daily.zarr` に書き出す（毎ステップ積算）。",
+        "en": "Write per-cell daily means of selected 2D fields to `daily.zarr` (accumulated every step).",
+    },
+    "daily_mean_vars": {
+        "ja": "`daily.zarr` に書き出す場（カンマ区切り）: sst（大気側 SST, 陸は NaN）, ocn_sst（OGCM 最上層水温, 海洋格子）, prw（可降水量）, olr, asr, precip_mm_day, t2_k, ts。",
+        "en": "Comma-separated fields for `daily.zarr`: sst (SST seen by the atmosphere, NaN over land), ocn_sst (OGCM top-level temperature on the ocean grid), prw (column water vapour), olr, asr, precip_mm_day, t2_k, ts.",
+    },
     "monthly_mean_enabled": {
         "ja": "時間平均 2D/3D/サブグリッド気候場 `monthly.zarr` の出力を有効化。",
         "en": "Enable writing time-averaged climate fields to `monthly.zarr`.",
@@ -769,6 +797,22 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
     "highfreq_upper_air_km": {
         "ja": "`highfreq.zarr` で抽出する上層スライスの目標高度 [km]（カンマ区切り、既定 `10,20,30,50,75`＝ジェット・CRMスポンジ下/上・成層圏界面・中間圏）。各モデルの最近傍鉛直層へ自動対応。",
         "en": "Comma-separated target altitudes [km] for `highfreq.zarr` upper-air slices (default `10,20,30,50,75`: jet, below/above CRM sponge, stratopause, mesosphere); automatically mapped to nearest valid model levels.",
+    },
+    "monthly_mean_vars": {
+        "ja": "`monthly.zarr` に書き出す変数名（カンマ区切り）。空文字列なら全変数を出力する。座標は常に保持され、存在しない変数名は警告を出して無視する。",
+        "en": "Comma-separated variable names written to `monthly.zarr`; empty keeps all variables. Coordinates are always kept; unknown names are warned about and ignored.",
+    },
+    "snapshots_vars": {
+        "ja": "`snapshots.zarr` に書き出す変数名（カンマ区切り）。空文字列なら全変数を出力する。",
+        "en": "Comma-separated variable names written to `snapshots.zarr`; empty keeps all variables.",
+    },
+    "highfreq_vars": {
+        "ja": "`highfreq.zarr` および `zonal_waves.zarr` に書き出す変数名（カンマ区切り、両ストア共通）。空文字列なら全変数を出力し、該当変数が 1 つもないストアは作成しない。",
+        "en": "Comma-separated variable names written to `highfreq.zarr` and `zonal_waves.zarr` (shared list); empty keeps all, and a store with no matching variable is not written.",
+    },
+    "cmip7_vars": {
+        "ja": "`cmip7_monthly.zarr` に書き出す CMIP7 変数名（カンマ区切り、例 `tas,pr,rlut`）。空文字列なら全変数を出力する。",
+        "en": "Comma-separated CMIP7 variable names written to `cmip7_monthly.zarr` (e.g. `tas,pr,rlut`); empty keeps all variables.",
     },
 
     # =========================================================================

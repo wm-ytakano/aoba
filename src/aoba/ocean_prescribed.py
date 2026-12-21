@@ -421,6 +421,9 @@ def step_prescribed_ocean(
     m_ice_presc = float(MC_SEAICE_CRIT) * torch.clamp(sic_t, 0.0, 1.0)
     keep_ice = is_ocn & (m_ice_prev > 1.0e-3) & (m_ice_presc > 1.0e-3)
     sfc.m_seaice = torch.where(is_ocn, m_ice_presc, sfc.m_seaice)
+    if getattr(sfc, "f_ice_prog", None) is not None:
+        # A coupled restart brings its own ice concentration, which takes precedence over m_seaice in the surface step
+        sfc.f_ice_prog = torch.where(is_ocn, torch.clamp(sic_t, 0.0, 1.0), sfc.f_ice_prog)
     sfc.t_seaice = torch.where(
         is_ocn & (~keep_ice),
         torch.full_like(sfc.t_seaice, float(C.T_FREEZE_OCEAN)),

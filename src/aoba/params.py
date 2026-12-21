@@ -53,6 +53,8 @@ class OutputConfig:
     zarr_dir_partition: str = "yearly"          # "yearly" (`year_XXXX/`) or "single"
     daily_csv_enabled: bool = True
     daily_csv_interval_days: float = 1.0
+    daily_mean_enabled: bool = False            # Write per-cell daily means of selected 2D fields to `daily.zarr`
+    daily_mean_vars: str = "sst,prw,olr"        # Comma-separated `daily.zarr` fields: sst, ocn_sst, prw, olr, asr, precip_mm_day, t2_k, ts
     monthly_mean_enabled: bool = True
     monthly_mean_periods_per_year: int = 12     # 12 -> monthly means; 24 -> semi-monthly, etc.
     monthly_mean_sample_hours: float = 5.0      # Sampling cadence within each averaging window (coprime to 24 h to avoid diurnal aliasing)
@@ -73,6 +75,10 @@ class OutputConfig:
     highfreq_interval_hours: float = 1.0        # Output cadence [hours] for `highfreq.zarr` and `zonal_waves.zarr` (1.0 h = 24x/day; IMERG diurnal & high-freq GW)
     highfreq_include_upper_air: bool = True     # Include selected upper-air altitude slices (T, u, v, w) in `highfreq.zarr`
     highfreq_upper_air_km: str = "10,20,30,50,75"  # Target altitudes [km] for `highfreq.zarr` upper-air slices (jet, CRM lid, stratopause, mesosphere)
+    monthly_mean_vars: str = ""                 # Comma-separated variables kept in `monthly.zarr`; empty keeps all
+    snapshots_vars: str = ""                    # Comma-separated variables kept in `snapshots.zarr`; empty keeps all
+    highfreq_vars: str = ""                     # Comma-separated variables kept in `highfreq.zarr` / `zonal_waves.zarr`; empty keeps all
+    cmip7_vars: str = ""                        # Comma-separated variables kept in `cmip7_monthly.zarr`; empty keeps all
 
 
 # Module mapping for `[section]` -> `(module_obj, module_attr_name)`
@@ -391,7 +397,7 @@ _FORCING_KEYS: tuple[str, ...] = (
     "crm_distill_stride", "crm_distill_warmup_steps",
     "crm_distill_dwell_steps", "crm_distill_hidden_dim", "crm_distill_replay_size",
     "enable_dust", "dust_emis_factor",
-    "h_ml_ocean", "ocean_mode", "ocean_grid_mode", "amip_sst_path", "amip_sst_offset_k", "ogcm_forcing_path", "ogcm_sss_restore_days", "ocean_glevel", "ocean_device", "ocean_nz", "ocean_stride", "ocean_bgc_stride", "enable_seaice_drift", "enable_ocean_bgc",
+    "h_ml_ocean", "ocean_mode", "ocean_grid_mode", "amip_sst_path", "amip_sst_offset_k", "enable_era5_nudging", "nudging_data_dir", "nudging_tau_hours", "nudging_scale_km", "nudging_vars", "ogcm_forcing_path", "ogcm_sss_restore_days", "ocean_glevel", "ocean_device", "ocean_nz", "ocean_stride", "ocean_bgc_stride", "enable_seaice_drift", "enable_ocean_bgc",
     "enable_river_routing", "enable_land_carbon", "enable_land_nitrogen", "enable_lightning", "lightning_scheme", "enable_red_sprites",
     "enable_fire_veg_feedback", "enable_seaice_evp_itd", "enable_ogcm_fct_zstar",
     "enable_ogcm_scale_aware_gm", "enable_ogcm_scale_aware_redi", "enable_ogcm_submeso", "enable_ogcm_tidal_mixing",

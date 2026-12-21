@@ -101,6 +101,25 @@ def test_b07_prescribed_ocean_preserves_cold_seaice_temp() -> None:
     assert torch.allclose(sfc.t_seaice[nc:], torch.full((n_cells - nc,), float(C.T_FREEZE_OCEAN)))
 
 
+def test_prescribed_ocean_overrides_restart_ice_concentration() -> None:
+    """An ice concentration left by a coupled restart follows the prescribed sea ice, over ocean only."""
+    mesh, sfc = _make_ocean_mesh_and_sfc(glevel=0)
+    n_cells = mesh.n_cells
+    is_ocean = sfc.surf_type == 0
+    sfc.f_ice_prog = torch.full((n_cells,), 0.7, dtype=torch.float32)
+    state = PrescribedOceanState(
+        time_yr=np.array([2000.0, 2001.0], dtype=np.float64),
+        sst_k=np.full((2, n_cells), float(C.T_FREEZE_OCEAN), dtype=np.float32),
+        sic=np.full((2, n_cells), 0.25, dtype=np.float32),
+        lat_rad=mesh.lat_cell,
+        is_ocean=is_ocean,
+        source_desc="synthetic",
+    )
+    step_prescribed_ocean(state, sfc, 2000.5)
+    assert torch.allclose(sfc.f_ice_prog[is_ocean], torch.full_like(sfc.f_ice_prog[is_ocean], 0.25))
+    assert torch.allclose(sfc.f_ice_prog[~is_ocean], torch.full_like(sfc.f_ice_prog[~is_ocean], 0.7))
+
+
 def test_b01_no_hotpath_sync_in_bgc_and_co2() -> None:
     """BGC burial and prognostic CO2 perform on-device tensor reductions without .item()/.cpu()."""
     for mod in (apply_atmospheric_bgc_deposition, step_prognostic_co2):

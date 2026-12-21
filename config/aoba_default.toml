@@ -82,6 +82,11 @@ ocean_mode = "ogcm_3d"
 ocean_grid_mode = "bc"
 amip_sst_path = ""
 amip_sst_offset_k = 0.0
+enable_era5_nudging = false
+nudging_data_dir = ""
+nudging_tau_hours = 1.0
+nudging_scale_km = 1000.0
+nudging_vars = "u,v,t"
 ogcm_forcing_path = ""
 ogcm_sss_restore_days = 30.0
 ocean_glevel = 7
@@ -197,6 +202,8 @@ days_per_year = 0.0
 zarr_dir_partition = "yearly"
 daily_csv_enabled = true
 daily_csv_interval_days = 1.0
+daily_mean_enabled = false
+daily_mean_vars = "sst,prw,olr"
 monthly_mean_enabled = true
 monthly_mean_periods_per_year = 12
 monthly_mean_sample_hours = 5.0
@@ -217,6 +224,10 @@ highfreq_enabled = true
 highfreq_interval_hours = 1.0
 highfreq_include_upper_air = true
 highfreq_upper_air_km = "10,20,30,50,75"
+monthly_mean_vars = ""
+snapshots_vars = ""
+highfreq_vars = ""
+cmip7_vars = ""
 
 # --- Fundamental Physical & Planetary Constants ---
 [constants]
