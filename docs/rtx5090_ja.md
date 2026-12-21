@@ -24,15 +24,18 @@ RTX 5090（Blackwell, `sm_120`, 32 GB GDDR7）1 枚での環境構築手順、�
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu128
 uv pip install --python .venv/bin/python "numpy>=1.24" "scipy>=1.10" "xarray>=2025.1" "zarr>=3.0" "netcdf4>=1.6" "matplotlib>=3.7" ninja setuptools
+uv pip install --python .venv/bin/python "transformers>=4.50" "safetensors>=0.4" "huggingface-hub>=0.27"
 uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
 ```
 
 ```bash
 source config/rtx5090/env.sh
-python -u setup_aoba.py --skip-tests --skip-smoke --device cuda
+python -u setup_aoba.py --skip-gemma --skip-tests --skip-smoke --device cuda
 ```
 
 `setup_aoba.py` が Earth2014 地形データ（約 75 MB）を `data/boundary/earth2014_5min/` に取得し、179 本の融合 CUDA カーネルを `sm_120` 向けにコンパイルしてオートチューン（約 50 秒）を実行する。結果は `~/.cache/aoba/autotune/cuda_nvidia_geforce_rtx_5090_cc120_170sm.json` に保存される。
+
+本家 v3.x 以降、`setup_aoba.py` は `transformers`, `safetensors`, `huggingface-hub` も必須とし（HESM のローカル Gemma 統治でのみ使う。既定は `enable_socioecon = false`）、ISRIC SoilGrids v2.0 の土壌組成（既定 `use_soil_texture = true`）を `data/boundary/soil_texture/` に取得する。GeoTIFF 12 枚で約 15 分かかる。`--skip-gemma` で Gemma の重みの取得を省く。
 
 ### 注意点
 
@@ -56,6 +59,22 @@ python -u setup_aoba.py --skip-tests --skip-smoke --device cuda
 - 成功した 3 構成ではいずれも融合カーネル・CUDA Graph のフォールバックは発生せず、GPU 使用率は 86–98%、平均消費電力は 210–385 W だった。
 - オートチューン結果：OSSP は `bf16`、`allow_tf32`・CUDA Graphs・`torch.compile` が有効、CUDA ストリームは無効。
 - `--days-per-year` で暦を縮めているため、月次処理（海洋・ESM 診断、月次出力）が通常より高頻度に走っている。上の値は実運用よりやや保守的である。
+
+### 本家 v3.2.0 取り込み後（2026-12-21）
+
+v3.2.0 では 24×24 の 3D CRM（`crm_dx = 1250 m`）、FP16 高速力学、OSSP 非同期教師が既定になった。`config/rtx5090/` の全構成を `make_configs.py` で作り直し、`--years 1 --days-per-year 4 --no-resume` の初期値スタートで実行した（G4 ALL-ESM のみ 1 年 12 日）。5 構成すべてが 32 GB に収まり、取り込み前より速い。
+
+| 構成 | 秒/モデル日 | ピーク VRAM | 取り込み前（§3, §6） |
+| :--- | ---: | ---: | ---: |
+| `earth_g4z64_g7z64_spinup.toml` | 4.4 | 17.1 GB | 12.5 秒, 23.5 GB |
+| `minimal_g4z56_g7z64_spinup.toml` | 5.0 | 14.0 GB | 9.3 秒, 14.2 GB |
+| `ag6z64_og6z32_all_esm.toml` | 13.6 | 18.7 GB | 25.5 秒, 17.1 GB |
+| `ag6z64_og7z36_all_esm.toml` | 16.5 | 25.1 GB | 30.6 秒, 25.2 GB |
+| `minimal_ag6z56_og7z64.toml` | 12.2 | 20.9 GB | 16.7 秒, 20.7 GB |
+
+- いずれも初期値からの短い積分で、通常の暦での長期積分の速度はまだ測っていない。
+- 本家 v1.2.1 以降、既定設定で人為エアロゾル・人為窒素沈着・LULCC・火山性エアロゾルが有効になった（CMIP 1850 プロトコル）。最小構成ではこれらを `make_configs.py` で再び無効にし、30 年の最小構成スピンアップ（`spinup_minimal_g4z56_g7z64_pi_v23`）と揃えた。無効にしないと、海塩も DMS もないまま 1850 年の人為硫酸塩だけが CCN として雲に効く。
+- **既知の問題（本家でも再現）**：最小構成スピンアップのリスタートから G4 ALL-ESM 構成を起動すると（`--init-from-restart .../spinup_minimal_g4z56_g7z64_pi_v23/year_0030/restart.pt --reset-clock`, `--days-per-year 36`）、25〜30 モデル日で風が非有限値になり停止する。本家 v3.2.0 そのもの（`config/presets/earth_g4z64_g7z64_all_esm_spinup.toml`）でも同じく停止するので、取り込みが原因ではない。v1.2.1 では同じ起動で 3 年間走った。
 
 ### OOM の原因
 
@@ -161,7 +180,7 @@ python -u scripts/run_aoba.py --config config/rtx5090/ag6z64_og7z36_all_esm.toml
 
 **残したもの**：埋め込み CRM（`enable_superparam`）と OSSP、3D OGCM（FCT-z*, GM/Redi, サブメソ, 潮汐混合）、EVP-ITD 海氷、海流相対風応力、波浪結合、河川ルーティング、地形性・非地形性重力波ドラッグ、RRTMGP＋3D-TICA、予報オゾン。陸面の生物物理（光合成・LAI・アルベド・蒸散）は陸面コアに組み込まれていて常に動く。
 
-**外したもの**（すべて `false`）：海洋 BGC・O₂/OMZ・Fe/LNOx 結合、陸域 C/N・火災、動的湖沼、MAML サブグリッド地形・湿地、ダスト・自然エアロゾル・エアロゾル放射・積雪 BC・BVOC-SOA、発雷・スプライト、水同位体、成層圏 CH₄→H₂O、OSSP シャドウ診断。
+**外したもの**（すべて `false`）：海洋 BGC・O₂/OMZ・Fe/LNOx 結合、陸域 C/N・火災、動的湖沼、MAML サブグリッド地形・湿地、ダスト・自然／人為エアロゾル・人為窒素沈着・エアロゾル放射・積雪 BC・BVOC-SOA、土地利用変化（LULCC）、火山性エアロゾル、発雷・スプライト、水同位体、成層圏 CH₄→H₂O、OSSP シャドウ診断。
 
 **簡略化したもの**：`z_top = 65 km`, `nz = 56`, `z_sponge_base = 52 km`（68 km 以上で起動する中間圏物理が止まる）、`microphysics_scheme = "two_moment"`。
 
