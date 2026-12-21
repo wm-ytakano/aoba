@@ -6837,11 +6837,15 @@ def step_aoba_model(
         r_planet_m = math.sqrt(max(float(mesh.area_cell.detach().cpu().to(torch.float64).sum().item()), 1.0) / (4.0 * math.pi))
         setattr(mesh, "_planet_radius_m", r_planet_m)
     _du_crm_is_inc = False
-    _do_sp_1d_cmt = (
-        bool(getattr(cfg, "enable_conv_cmt", True))
-        and not (int(cfg.crm_ny) > 1 and int(cfg.crm_nx) > 1)
-        and not bool(cfg.enable_2d_crm_cmt)
-    )
+    # With a sparse 3D teacher pool the OSSP student drives every host column. Its momentum head is a raw
+    # network output (bounded only at +-4 m/s per step) trained on just `n_pool` columns, and near the equator no Coriolis
+    # force balances its errors, so host columns take MYNN mixing plus the bounded downgradient CMT instead, exactly
+    # as with a 2D CRM. Resolved 3D CMT still acts wherever genuine 3D CRM columns drive the host.
+    _crm_3d = int(cfg.crm_ny) > 1 and int(cfg.crm_nx) > 1
+    _stu_3d_host = _crm_3d and use_sparse_crm_pool(cfg, int(mesh.n_cells))
+    _no_2d_cmt = not bool(cfg.enable_2d_crm_cmt)
+    _suppress_stu_mom = _stu_3d_host or (int(cfg.crm_ny) == 1 and int(cfg.crm_nx) > 1 and _no_2d_cmt)
+    _do_sp_1d_cmt = bool(getattr(cfg, "enable_conv_cmt", True)) and (_stu_3d_host or (not _crm_3d and _no_2d_cmt))
     _did_cg_ossp_post_tile = False
     _use_split_lt = False
     if bool(cfg.enable_superparam):
@@ -9747,11 +9751,8 @@ def step_aoba_model(
                 atmos.q_v = stu_out["q_v"]
                 atmos.q_c = stu_out["q_c"]
                 atmos.q_i = stu_out["q_i"]
-                _suppress_2d_cmt = (
-                    int(cfg.crm_ny) == 1 and int(cfg.crm_nx) > 1 and not bool(cfg.enable_2d_crm_cmt)
-                )
-                u_stu_mean = u_mynn_sd if _suppress_2d_cmt else stu_out["u"]
-                v_stu_mean = v_mynn_sd if _suppress_2d_cmt else stu_out["v"]
+                u_stu_mean = u_mynn_sd if _suppress_stu_mom else stu_out["u"]
+                v_stu_mean = v_mynn_sd if _suppress_stu_mom else stu_out["v"]
                 if (not _do_sp_1d_cmt) and (atmos_mode != "c"):
                     du_crm_c = u_stu_mean - u_host_new
                     dv_crm_c = v_stu_mean - v_host_new
@@ -10106,11 +10107,8 @@ def step_aoba_model(
                 atmos.q_v.index_copy_(1, s_idx, stu_out["q_v"])
                 atmos.q_c.index_copy_(1, s_idx, stu_out["q_c"])
                 atmos.q_i.index_copy_(1, s_idx, stu_out["q_i"])
-                _suppress_2d_cmt_s = (
-                    int(cfg.crm_ny) == 1 and int(cfg.crm_nx) > 1 and not bool(cfg.enable_2d_crm_cmt)
-                )
-                u_stu_s = u_mynn_sd.index_select(1, s_idx) if _suppress_2d_cmt_s else stu_out["u"]
-                v_stu_s = v_mynn_sd.index_select(1, s_idx) if _suppress_2d_cmt_s else stu_out["v"]
+                u_stu_s = u_mynn_sd.index_select(1, s_idx) if _suppress_stu_mom else stu_out["u"]
+                v_stu_s = v_mynn_sd.index_select(1, s_idx) if _suppress_stu_mom else stu_out["v"]
                 du_crm_c.index_copy_(1, s_idx, (u_stu_s - u_host_new.index_select(1, s_idx)) / dt)
                 dv_crm_c.index_copy_(1, s_idx, (v_stu_s - v_host_new.index_select(1, s_idx)) / dt)
 

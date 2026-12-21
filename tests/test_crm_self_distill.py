@@ -1117,3 +1117,50 @@ if __name__ == "__main__":
     test_shadow_divergence_abrupt_4xco2_atmos_and_land()
     test_restart_grid_remap_ossp_reset()
     print("ALL CRM + RADIATION SELF-DISTILLATION TESTS PASSED!")
+
+
+def test_student_momentum_head_cannot_accelerate_host_in_3d_pool_mode(monkeypatch) -> None:
+    """With a sparse 3D teacher pool the student's raw momentum output must not reach the host wind.
+
+    The student drives every host column there, and its momentum head may emit several m/s per step. Near the
+    equator that spun up 100-200 m/s jets within days on a warm start and ended in a non-finite state.
+    """
+    import aoba.crm_self_distill as sd
+
+    dev = torch.device("cpu")
+    predict = sd.predict_student_columns
+
+    def _run(bias_ms: float) -> tuple[torch.Tensor, int]:
+        calls = [0]
+
+        def _biased(*args, **kwargs):
+            out, unc = predict(*args, **kwargs)
+            calls[0] += 1
+            return {**out, "u": out["u"] + bias_ms}, unc
+
+        monkeypatch.setattr(sd, "predict_student_columns", _biased)
+        torch.manual_seed(23)
+        m = init_aoba_model(
+            AOBAConfig(
+                glevel=1, nz=16, z_top=30000.0, z_sponge_base=24000.0,
+                crm_ny=8, crm_nx=8, crm_dx=2000.0, crm_sfc_tiles=4,
+                dt_host=360.0, n_host_dyn_substeps=1, n_crm_dyn_substeps=4,
+                rad_stride=2, rad_scheme="four_band", microphysics_scheme="two_moment", ocean_mode="ekman_sw",
+                use_earth2014=False, enable_dust=False, enable_natural_aerosols=False, enable_land_carbon=False,
+                enable_ocean_bgc=False, enable_river_routing=False,
+                enable_crm_self_distill=True, enable_rad_self_distill=False,
+                crm_distill_stride=8, crm_distill_warmup_steps=1, crm_distill_dwell_steps=48,
+                crm_distill_hidden_dim=32, crm_distill_replay_size=512,
+            ),
+            device=dev,
+        )
+        assert m.sparse_crm_pool is not None
+        for _ in range(3):
+            step_aoba_model(m)
+        return m.atmos.u_edge.clone(), calls[0]
+
+    u_ref, n_ref = _run(0.0)
+    u_bias, n_bias = _run(4.0)
+    assert n_ref > 0 and n_bias > 0
+    assert torch.isfinite(u_bias).all()
+    assert float((u_bias - u_ref).abs().max()) < 0.5
