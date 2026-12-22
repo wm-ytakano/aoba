@@ -499,12 +499,12 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "en": "Compute passive 222Rn and its decay product 210Pb (default false; needs aerosols). 222Rn uses the Jacob et al. (1997) source (1 atom cm-2 s-1 on land 60S-60N, 0.005 over oceans and land at 60-70 degrees, a third over frozen ground); 210Pb is removed like sulfate. They test vertical transport and wet removal.",
     },
     "enable_aerosol_convective_transport": {
-        "ja": "海塩・硫酸塩・BC・有機物エアロゾルと 222Rn・210Pb を、閉鎖式の対流プルーム（同位体と同じ上昇流・補償下降流）で運ぶ（既定 false、水同位体が必要）。上昇流中では、凝結水のうち降水になる割合に捕捉率 R（溶けやすい粒子 0.99、溶けにくい BC 0.40、Stier et al., 2005）を掛けた分を除去し、降水の再蒸発に応じて放出する。",
-        "en": "Carry sea salt, sulfate, BC and OC aerosols, 222Rn and 210Pb with the closure's convective plume (the updraft and compensating subsidence that water isotopes follow; default false, needs water isotopes). In the updraft the share R x E is scavenged, E being the share of the updraft condensate that rains out and R 0.99 for soluble and 0.40 for fresh BC (Stier et al., 2005); evaporating precipitation releases it in proportion.",
+        "ja": "海塩・硫酸塩・BC・有機物エアロゾルと 222Rn・210Pb を、閉鎖式の対流プルーム（同位体と同じ上昇流・補償下降流）で運ぶ（既定 false、OSSP の閉鎖式が動くとき）。上昇流中では、凝結水のうち降水になる割合に捕捉率 R（溶けやすい粒子 0.99、溶けにくい BC 0.40、Stier et al., 2005）を掛けた分を除去し、降水の再蒸発に応じて放出する。",
+        "en": "Carry sea salt, sulfate, BC and OC aerosols, 222Rn and 210Pb with the closure's convective plume (the updraft and compensating subsidence that water isotopes follow; default false; works where the OSSP closure runs). In the updraft the share R x E is scavenged, E being the share of the updraft condensate that rains out and R 0.99 for soluble and 0.40 for fresh BC (Stier et al., 2005); evaporating precipitation releases it in proportion.",
     },
     "enable_aerosol_flux_washout": {
-        "ja": "海塩・硫酸塩・BC・有機物エアロゾルと 210Pb の降水による除去を、地上降水に 14 km まで届く固定の鉛直分布を掛けた量ではなく、閉鎖式が各層で出す降水量（上から積算した降水生成から再蒸発を引いたもの）に比例させる（既定 false、水同位体が必要）。雲より上の層は除去されない。",
-        "en": "Scale the precipitation washout of sea salt, sulfate, BC and OC aerosols and 210Pb with the closure's own layer precipitation flux (precipitation released above, less what evaporates) instead of the surface precipitation times a fixed profile reaching 14 km (default false; needs water isotopes). Layers above the precipitating cloud are not washed.",
+        "ja": "海塩・硫酸塩・BC・有機物エアロゾルと 210Pb の降水による除去を、地上降水に 14 km まで届く固定の鉛直分布を掛けた量ではなく、閉鎖式が各層で出す降水量（上から積算した降水生成から再蒸発を引いたもの）に比例させる（既定 false、OSSP の閉鎖式が動くとき）。雲より上の層は除去されない。",
+        "en": "Scale the precipitation washout of sea salt, sulfate, BC and OC aerosols and 210Pb with the closure's own layer precipitation flux (precipitation released above, less what evaporates) instead of the surface precipitation times a fixed profile reaching 14 km (default false; works where the OSSP closure runs). Layers above the precipitating cloud are not washed.",
     },
     "enable_prognostic_ch4_n2o": {
         "ja": "湿地・山火事・土壌・海洋 OMZ からの CH₄ / N₂O 放出と OH・成層圏 UV 消滅を解く温室効果ガス予報を有効化。",

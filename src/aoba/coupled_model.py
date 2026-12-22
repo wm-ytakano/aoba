@@ -24,7 +24,6 @@ import copy
 from dataclasses import dataclass, field, fields
 import math
 import os
-import warnings
 from pathlib import Path
 from typing import Any
 import torch
@@ -190,8 +189,8 @@ class AOBAConfig:
     enable_bgc_fe_lnox_coupling: bool = True # Dust Fe ocean fertilization & LNOx marine NO3 deposition into FlexPFT
     enable_bvoc_soa: bool = True             # EEO forest BVOC (isoprene/monoterpene) -> SOA -> CCN feedback
     enable_radionuclide_tracers: bool = False  # Passive 222Rn and 210Pb (Jacob et al., 1997) to test transport and wet removal
-    enable_aerosol_flux_washout: bool = False  # Washout follows the closure's layer precipitation flux, not a fixed 14 km profile (needs water isotopes)
-    enable_aerosol_convective_transport: bool = False  # Aerosols, 222Rn, 210Pb ride the closure's plume with in-plume scavenging (needs water isotopes)
+    enable_aerosol_flux_washout: bool = False  # Washout follows the closure's layer precipitation flux, not a fixed 14 km profile
+    enable_aerosol_convective_transport: bool = False  # Aerosols, 222Rn, 210Pb ride the closure's plume with in-plume scavenging
     enable_prognostic_ch4_n2o: bool = False  # Prognostic natural CH4 (wetland/fire/OH) & N2O (soil/ocean/UV) cycles
     enable_silicate_weathering: bool = False # Carbonate-silicate weathering CO2 thermostat & riverine alkalinity
     enable_co2_3d_transport: bool = False    # 3D SCVT FCT CO2 transport (Keeling Curve) when co2_mode="prognostic"
@@ -2034,10 +2033,6 @@ def init_aoba_model(
         from aoba.aerosols import init_radionuclide_tracers
 
         init_radionuclide_tracers(model.aerosols, mesh.lat_cell)
-    if bool(cfg.enable_aerosol_convective_transport) and not bool(cfg.enable_water_isotopes):
-        warnings.warn("enable_aerosol_convective_transport needs the closure water fluxes of enable_water_isotopes; it does nothing without them")
-    if bool(cfg.enable_aerosol_flux_washout) and not bool(cfg.enable_water_isotopes):
-        warnings.warn("enable_aerosol_flux_washout needs the closure water fluxes of enable_water_isotopes; it does nothing without them")
     if str(cfg.ocean_mode).strip().lower() == "prescribed_sst":
         from aoba.ocean_prescribed import init_prescribed_ocean_state, step_prescribed_ocean
 
@@ -7741,7 +7736,7 @@ def step_aoba_model(
         (qn_iso_adv if qn_iso_adv is not None else atmos.q_n.clone()) if bool(cfg.enable_water_isotopes) else None
     )
     mix_iso: torch.Tensor | None = None  # Two-way turbulent water exchange at interior faces for water isotopes
-    flux_iso: torch.Tensor | None = None  # Closure-internal water fluxes that water isotopes follow
+    flux_iso: torch.Tensor | None = None  # Closure-internal water fluxes (followed by water isotopes and aerosols)
 
     if cfg.enable_superparam:
         chunk = int(cfg.crm_col_chunk) if int(cfg.crm_col_chunk) > 0 else max(int(nc), 1)
@@ -9817,7 +9812,14 @@ def step_aoba_model(
                     zero_sfc_sd, zero_sfc_sd, zero_sfc_sd, zero_sfc_sd,
                     dt,
                     sub_maps_stu=sub_maps_all_sd,
-                    want_flux=(bool(cfg.enable_water_isotopes) and bool(shadow_pool)),
+                    want_flux=(
+                        bool(shadow_pool)
+                        and (
+                            bool(cfg.enable_water_isotopes)
+                            or bool(cfg.enable_aerosol_convective_transport)
+                            or bool(cfg.enable_aerosol_flux_washout)
+                        )
+                    ),
                     buoy_flux_sfc=buoy_cbl_stu_all,
                     m_org=m_org_stu_all,
                 )
@@ -11484,7 +11486,7 @@ def step_aoba_model(
         _has_transp_cg = sfc_diag_sub.transp is not None
         _has_iso_qn_pre_cg = _do_iso and (qn_pre_iso is not None)
         _has_iso_mix_cg = _do_iso and (mix_iso is not None)
-        _has_iso_flux_cg = _do_iso and (flux_iso is not None)
+        _has_iso_flux_cg = flux_iso is not None  # also used by the aerosols
         _has_iso_land_cg = _do_iso and (land_iso is not None)
         _has_iso_inland_cg = _has_iso_land_cg and (inland_iso is not None)
         _has_anthro_cg = _do_aero and _do_anthro_cg
