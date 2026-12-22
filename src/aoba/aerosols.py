@@ -39,6 +39,7 @@ from aoba import constants as C
 from aoba.kernels import (
     can_use_elem_metal,
     dispatch_aerosol_bc_aging_arg00_ccn_metal,
+    dispatch_aerosol_plume_metal,
     dispatch_natural_aerosol_4sp_metal,
     get_active_gpu_backend,
 )
@@ -82,6 +83,11 @@ RN222_FROZEN_FACTOR: float = 1.0 / 3.0  # Land emission is cut threefold below 0
 
 # Order of the rows of `budget_acc` [kg m^-2 for aerosols and dust; atoms m^-2 for 222Rn and 210Pb]
 AEROSOL_SPECIES: tuple[str, ...] = ("ss", "so4", "bc", "oc")
+# In-plume (convective) scavenging ratios: share of a tracer in the updraft that sits in its condensate, for soluble
+# accumulation/coarse and insoluble modes (Stier et al., 2005, ACP 5, 1125, Table 3, convective clouds)
+PLUME_R_SOLUBLE: float = 0.99
+PLUME_R_INSOLUBLE: float = 0.40
+MAX_AEROSOL_PLUME_SUBSTEPS: int = 32
 BUDGET_FIELDS: tuple[str, ...] = (
     tuple(f"emis_{sp}" for sp in AEROSOL_SPECIES)
     + tuple(f"drydep_{sp}" for sp in AEROSOL_SPECIES)
@@ -634,6 +640,74 @@ def _aerosol_deposition(
     return dry, torch.clamp(loss - dry, min=0.0)
 
 
+def _aerosol_plume_transport_core(
+    q: torch.Tensor,             # [n_tr, Nz, N] tracer mixing ratios
+    rho_d: torch.Tensor,
+    dz_c: torch.Tensor,
+    water_flux: torch.Tensor,    # [11, Nz, N] host closure fluxes (water_isotopes.WATER_FLUX_PLANES)
+    r_scav: torch.Tensor,        # [n_tr, N] in-plume scavenging ratio R
+    max_substeps: int = MAX_AEROSOL_PLUME_SUBSTEPS,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Carry tracers with the host closure's convective plume; returns `(q_new, wet [n_tr, N] per step)`.
+
+    PyTorch twin of the `aerosol_plume_col` GPU kernel. The updraft takes the share `1 - w_keep` of its air from each
+    layer, sheds it into the layer above and sinks the same air mass back down (compensating subsidence), as the water
+    of `water_isotopes._step_convective_isotopes_core` does. Inside the updraft the share `R * E` of the tracer goes
+    into precipitation, with `E = dq_out_u / dq_cond_u` the share of the updraft condensate that rains out (Stier et
+    al., 2005, Eq. 6-7). That tracer falls with the precipitation; evaporation in a layer releases the evaporated share
+    of it (Stier et al., 2005, Eq. 11-12), and the rest reaches the ground. The column closes to round-off.
+    """
+    m_up, w_keep, dq_cond_u, dq_out_u = water_flux[1], water_flux[2], water_flux[3], water_flux[4]
+    p_fall, dq_evap = water_flux[8], water_flux[9]
+    n_tr, nz = int(q.shape[0]), int(q.shape[1])
+    dm = torch.clamp(rho_d * dz_c, min=1.0e-12)
+    fp = torch.where(dq_cond_u > 1.0e-12, torch.clamp(dq_out_u / torch.clamp(dq_cond_u, min=1.0e-12), 0.0, 1.0),
+                     torch.zeros_like(dq_cond_u))
+    chi = torch.clamp(q, min=0.0).clone()
+    m_pos = torch.clamp(m_up, min=0.0)
+    lo = torch.zeros_like(dm)
+    lo[:-1] = lo[:-1] + m_pos[:-1] * (1.0 - w_keep[:-1])
+    lo[1:] = lo[1:] + m_pos[:-1]
+    n_sub = torch.clamp(torch.ceil((lo / dm).amax(dim=0) / 0.9), 1.0, float(max_substeps))
+    sc = torch.zeros_like(chi)
+    z0 = torch.zeros_like(chi[:, 0])
+    for j in range(int(n_sub.max())):
+        act = (n_sub > float(j)).to(chi.dtype) / n_sub
+        dlt = torch.zeros_like(chi)
+        chi_u = z0
+        for k in range(nz - 1):
+            on = m_up[k] > 0.0
+            c_mix = torch.where(on, w_keep[k] * chi_u + (1.0 - w_keep[k]) * chi[:, k], z0)
+            s_k = r_scav * fp[k] * c_mix
+            chi_u = torch.where(on, torch.clamp(c_mix - s_k, min=0.0), z0)
+            ma = torch.where(on, m_up[k] * act, torch.zeros_like(act))
+            down = chi[:, k + 1]
+            dlt[:, k] = dlt[:, k] - ma * (c_mix - down)
+            dlt[:, k + 1] = dlt[:, k + 1] + ma * (chi_u - down)
+            sc[:, k + 1] = sc[:, k + 1] + ma * s_k
+        chi = torch.clamp(chi + dlt / dm, min=0.0)
+    p = torch.zeros_like(dm[0])
+    a = z0.clone()
+    for k in range(nz - 1, -1, -1):
+        p = p + torch.clamp(p_fall[k], min=0.0)
+        a = a + sc[:, k]
+        e = torch.minimum(torch.clamp(dq_evap[k], min=0.0) * dm[k], p)
+        rel = torch.where((p > 1.0e-12) & (a > 0.0), a * e / torch.clamp(p, min=1.0e-12), torch.zeros_like(a))
+        chi[:, k] = chi[:, k] + rel / dm[k]
+        a = a - rel
+        p = p - e
+    return chi, torch.clamp(a, min=0.0)
+
+
+def aerosol_plume_transport(
+    q: torch.Tensor, rho_d: torch.Tensor, dz_c: torch.Tensor, water_flux: torch.Tensor, r_scav: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_aerosol_plume_transport_core` on the fused GPU kernel when available."""
+    if q.device.type == "cuda" and q.dtype == torch.float32:
+        return dispatch_aerosol_plume_metal(q, rho_d, dz_c, water_flux.to(q.dtype), r_scav, MAX_AEROSOL_PLUME_SUBSTEPS)
+    return _aerosol_plume_transport_core(q, rho_d, dz_c, water_flux.to(q.dtype), r_scav)
+
+
 def step_radionuclides_column(
     aero: NaturalAerosolState,
     rho_d: torch.Tensor,
@@ -644,8 +718,12 @@ def step_radionuclides_column(
     precip_rate: torch.Tensor,
     u_star_cell: torch.Tensor,
     dt: float,
+    water_flux: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Advance 222Rn and 210Pb one step; returns `(222Rn emission, 210Pb dry, 210Pb wet deposition)` [atoms m^-2 s^-1].
+
+    With `water_flux`, both also ride the convective plume (`aerosol_plume_transport`): 222Rn as an insoluble gas,
+    210Pb with the soluble scavenging ratio.
 
     222Rn: soil source (Jacob et al., 1997), PBL mixing and decay. 210Pb: the decayed 222Rn, PBL mixing, then sulfate's
     settling, dry deposition and wet scavenging, so it tests the removal applied to submicron aerosol.
@@ -671,8 +749,34 @@ def step_radionuclides_column(
     q_pb, dry = _settle_dry_column(q_pb, m_k, rho_d, SO4_V_SETTLE, SO4_V_DRY, dt)
     wash = _aerosol_wash_factor(dz_c, precip_rate, SO4_WET_SCAV, dt)
     wet = (m_k * q_pb * (1.0 - wash)).sum(dim=0) / dt
-    aero.q_pb210 = q_pb * wash * math.exp(-PB210_LAMBDA_S * float(dt))
+    q_pb = q_pb * wash
+    if water_flux is not None:
+        r = torch.stack([torch.zeros_like(emis), torch.full_like(emis, PLUME_R_SOLUBLE)], dim=0)
+        q2, wet2 = aerosol_plume_transport(torch.stack([aero.q_rn222, q_pb], dim=0), rho_d, dz_c, water_flux, r)
+        aero.q_rn222, q_pb = q2[0], q2[1]
+        wet = wet + wet2[1] / dt
+    aero.q_pb210 = q_pb * math.exp(-PB210_LAMBDA_S * float(dt))
     return emis, dry, wet
+
+
+def _plume_four_species(
+    aero: NaturalAerosolState, rho_d: torch.Tensor, dz_c: torch.Tensor, water_flux: torch.Tensor,
+    bc_phil: torch.Tensor | float,
+) -> torch.Tensor:
+    """Convective plume step of sea salt, sulfate, BC and OC; returns their wet deposition `[4, N]` per step [kg m^-2].
+
+    Sea salt, sulfate and OC take the soluble ratio; BC moves from the insoluble to the soluble ratio as it ages.
+    """
+    like = aero.q_ss[0]
+    phil = torch.clamp(torch.as_tensor(bc_phil, dtype=like.dtype, device=like.device), 0.0, 1.0) * torch.ones_like(like)
+    r_bc = PLUME_R_INSOLUBLE + (PLUME_R_SOLUBLE - PLUME_R_INSOLUBLE) * phil
+    sol = torch.full_like(like, PLUME_R_SOLUBLE)
+    q_new, wet = aerosol_plume_transport(
+        torch.stack([aero.q_ss, aero.q_so4, aero.q_bc, aero.q_oc], dim=0), rho_d, dz_c, water_flux,
+        torch.stack([sol, sol, r_bc, sol], dim=0),
+    )
+    aero.q_ss, aero.q_so4, aero.q_bc, aero.q_oc = q_new.unbind(0)
+    return wet
 
 
 def step_natural_aerosols_column(
@@ -701,10 +805,13 @@ def step_natural_aerosols_column(
     q_dust_3d: torch.Tensor | None = None,
     w_eff: float | torch.Tensor = 0.4,
     dust_budget_kgm2s: torch.Tensor | None = None,
+    water_flux: torch.Tensor | None = None,
 ) -> None:
     """Advance natural + optional anthropogenic aerosol columns (emission, plume, PBL mixing, settling, washout) & AOD/CCN.
 
     `dust_budget_kgm2s` `[3, N]` (dust emission, dry and wet deposition of this step) joins the budget accumulators.
+    `water_flux` (the host closure's `WATER_FLUX_PLANES`) adds convective transport with in-plume scavenging of the four
+    species, 222Rn and 210Pb (`aerosol_plume_transport`); without it they see no convective transport.
     """
     if enable_natural_sources:
         emis_ss, emis_so4 = compute_seasalt_and_dms_emissions(
@@ -852,21 +959,28 @@ def step_natural_aerosols_column(
             )
             dry_l.append(d_i)
             wet_l.append(w_i)
+        if water_flux is not None:
+            wet_p = _plume_four_species(aero, rho_d, dz_c, water_flux, bc_phil_mean) / float(dt)
+            wet_l = [w + wp for w, wp in zip(wet_l, wet_p.unbind(0))]
         z_b = torch.zeros_like(emis_ss)
         du_b = list(dust_budget_kgm2s.unbind(0)) if dust_budget_kgm2s is not None else [z_b, z_b, z_b]
         rn_b = [z_b, z_b, z_b]
         if aero.q_rn222 is not None and aero.q_pb210 is not None:
             rn_b = list(step_radionuclides_column(
                 aero, rho_d, dz_c, surf_type, f_seaice, temp_3d[0] if temp_3d is not None else None,
-                precip_rate, u_st, dt,
+                precip_rate, u_st, dt, water_flux=water_flux,
             ))
         rows = [torch.clamp(e, min=0.0) for e in emis_4.unbind(0)] + dry_l + wet_l + du_b + rn_b
         aero.budget_acc = aero.budget_acc + float(dt) * torch.stack(rows, dim=0).to(aero.budget_acc.dtype)
         aero.budget_acc_s = aero.budget_acc_s + float(dt)
-    elif aero.q_rn222 is not None and aero.q_pb210 is not None:
-        step_radionuclides_column(
-            aero, rho_d, dz_c, surf_type, f_seaice, temp_3d[0] if temp_3d is not None else None, precip_rate, u_st, dt
-        )
+    else:
+        if water_flux is not None:
+            _plume_four_species(aero, rho_d, dz_c, water_flux, bc_phil_mean)
+        if aero.q_rn222 is not None and aero.q_pb210 is not None:
+            step_radionuclides_column(
+                aero, rho_d, dz_c, surf_type, f_seaice, temp_3d[0] if temp_3d is not None else None, precip_rate, u_st,
+                dt, water_flux=water_flux,
+            )
 
     # Prognostic hydrophobic -> hydrophilic BC aging (tau ~ 1.5 d), BC deposition, & ARG00 CCN activation
     import math as _math

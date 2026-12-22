@@ -43,6 +43,7 @@ def period(start: str, end: str, years: int, sst: str) -> dict:
 
 # Evaluation-only tracers of the G6 runs
 TRACERS = {("forcing", "enable_radionuclide_tracers"): True}
+CONVTR = {("forcing", "enable_aerosol_convective_transport"): True}
 
 SST_2010 = "era5_sst_sic_200611-201012.npz"
 SST_1990 = "era5_sst_sic_1985-1991.npz"
@@ -54,6 +55,9 @@ TARGETS = {
     # Base experiment: two months of spin-up, then the year 2010
     "g6_spinup_200911-200912.toml": (G6_BASE, {**period("2009-11-01", "2010-01-01", 1, SST_2010), **TRACERS}),
     "g6_2010.toml": (G6_BASE, {**period("2010-01-01", "2011-01-01", 1, SST_2010), **TRACERS}),
+    # Stage 3 candidate: aerosols, 222Rn and 210Pb ride the closure's convective plume
+    "g6_spinup_200911-200912_convtr.toml": (G6_BASE, {**period("2009-11-01", "2010-01-01", 1, SST_2010), **TRACERS, **CONVTR}),
+    "g6_2010_convtr.toml": (G6_BASE, {**period("2010-01-01", "2011-01-01", 1, SST_2010), **TRACERS, **CONVTR}),
     # Independent year for the final check of a candidate (GNIP monthly data)
     "g6_spinup_198911-198912.toml": (G6_BASE, {**period("1989-11-01", "1990-01-01", 1, SST_1990), **TRACERS}),
     "g6_1990.toml": (G6_BASE, {**period("1990-01-01", "1991-01-01", 1, SST_1990), **TRACERS}),

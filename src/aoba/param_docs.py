@@ -498,6 +498,10 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "受動トレーサーの 222Rn と、その壊変で生じる 210Pb を計算する（既定 false、エアロゾルが有効なとき）。Rn は Jacob et al. (1997) の放出（陸 60°S–60°N で 1 atom cm⁻² s⁻¹、海洋と 60–70° の陸で 0.005、凍結時は 1/3）、Pb は硫酸塩と同じ沈着を受け、鉛直輸送と湿性除去の評価に使う。",
         "en": "Compute passive 222Rn and its decay product 210Pb (default false; needs aerosols). 222Rn uses the Jacob et al. (1997) source (1 atom cm-2 s-1 on land 60S-60N, 0.005 over oceans and land at 60-70 degrees, a third over frozen ground); 210Pb is removed like sulfate. They test vertical transport and wet removal.",
     },
+    "enable_aerosol_convective_transport": {
+        "ja": "海塩・硫酸塩・BC・有機物エアロゾルと 222Rn・210Pb を、閉鎖式の対流プルーム（同位体と同じ上昇流・補償下降流）で運ぶ（既定 false、水同位体が必要）。上昇流中では、凝結水のうち降水になる割合に捕捉率 R（溶けやすい粒子 0.99、溶けにくい BC 0.40、Stier et al., 2005）を掛けた分を除去し、降水の再蒸発に応じて放出する。",
+        "en": "Carry sea salt, sulfate, BC and OC aerosols, 222Rn and 210Pb with the closure's convective plume (the updraft and compensating subsidence that water isotopes follow; default false, needs water isotopes). In the updraft the share R x E is scavenged, E being the share of the updraft condensate that rains out and R 0.99 for soluble and 0.40 for fresh BC (Stier et al., 2005); evaporating precipitation releases it in proportion.",
+    },
     "enable_prognostic_ch4_n2o": {
         "ja": "湿地・山火事・土壌・海洋 OMZ からの CH₄ / N₂O 放出と OH・成層圏 UV 消滅を解く温室効果ガス予報を有効化。",
         "en": "Enable prognostic global CH₄ and N₂O budgets balancing natural sources against OH and stratospheric UV sinks.",

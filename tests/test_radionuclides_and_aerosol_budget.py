@@ -186,3 +186,66 @@ def test_coupled_radionuclides_are_advected_and_conserved() -> None:
     land = model.sfc.surf_type == SURF_LAND
     assert float(ae.q_rn222[0][land].mean()) > 20.0 * float(ae.q_rn222[0][~land].mean())
     assert float(ae.q_rn222[3:].max()) > 0.0  # Mixed and advected above the surface layers
+
+
+def _plume_flux(nz: int, nc: int, dz: torch.Tensor, rho: torch.Tensor, dev: torch.device, scale: float = 1.0):
+    """Synthetic closure fluxes: a plume from the surface to ~9 km raining out above 3 km, rain evaporating below 2 km."""
+    from aoba.water_isotopes import WATER_FLUX_PLANES
+
+    z_top = torch.cumsum(dz, dim=0)
+    wf = torch.zeros((len(WATER_FLUX_PLANES), nz, nc), device=dev)
+    prof = torch.clamp(1.0 - z_top / 9000.0, min=0.0) * torch.clamp(z_top / 600.0, max=1.0)
+    col = torch.linspace(0.2, 1.0, nc, device=dev)  # columns from weak to strong convection
+    wf[1] = scale * 4.0 * prof * col  # updraft air crossing each face per step [kg m^-2]
+    wf[1, -1] = 0.0
+    wf[2] = torch.where(z_top > 600.0, 0.9, 0.3).expand(nz, nc)
+    wf[3] = torch.where(z_top > 2000.0, 1.0e-3, 0.0).expand(nz, nc)
+    wf[4] = torch.where(z_top > 3000.0, 0.4e-3, 0.0).expand(nz, nc)
+    p_layer = (wf[1] * wf[4]).roll(1, dims=0)  # plume rain released in the layer above each face
+    p_layer[0] = 0.0
+    wf[8] = p_layer + torch.where(z_top > 3000.0, 2.0e-3, 0.0)  # plus layer (stratiform) rain [kg m^-2 per step]
+    wf[9] = torch.where(z_top < 2000.0, 1.0e-6, 0.0).expand(nz, nc)  # evaporation [kg kg^-1 per step]
+    return wf
+
+
+def test_aerosol_plume_transport_conserves_and_lifts():
+    from aoba.aerosols import PLUME_R_SOLUBLE, _aerosol_plume_transport_core, aerosol_plume_transport
+
+    nz, nc = 40, 6
+    for dev in _DEVS:
+        dz, z_c, rho = _column(nz, nc, dev)
+        dm = rho * dz
+        for scale in (1.0, 40.0):  # 40x needs several sub-steps
+            wf = _plume_flux(nz, nc, dz, rho, dev, scale)
+            q = torch.zeros((3, nz, nc), device=dev)
+            q[:, :3] = 1.0e-9  # tracer in the lowest 900 m
+            r = torch.stack([torch.zeros(nc, device=dev), torch.full((nc,), PLUME_R_SOLUBLE, device=dev),
+                             torch.full((nc,), 0.4, device=dev)], dim=0)
+            q_new, wet = aerosol_plume_transport(q, rho, dz, wf, r)
+            m0, m1 = (q * dm).sum(dim=1), (q_new * dm).sum(dim=1)
+            assert torch.all(q_new >= 0.0)
+            # Column mass closes: before = after + wet deposition; the insoluble gas is not scavenged
+            assert torch.allclose(m1 + wet, m0, rtol=2.0e-5, atol=1.0e-18)
+            assert float(wet[0].abs().max()) == 0.0
+            assert torch.all(wet[1] > wet[2]) and torch.all(wet[2] > 0.0)
+            # The plume lifts the gas out of the boundary layer, more in stronger convection
+            above = (q_new[0] * dm)[z_c.squeeze() > 3000.0 if z_c.dim() == 1 else (z_c[:, 0] > 3000.0)].sum(dim=0)
+            assert torch.all(above > 0.0) and torch.all(above[1:] > above[:-1])
+            if dev.type == "cuda":
+                q_ref, wet_ref = _aerosol_plume_transport_core(q, rho, dz, wf, r)
+                assert torch.allclose(q_new, q_ref, rtol=1.0e-4, atol=1.0e-16)
+                assert torch.allclose(wet, wet_ref, rtol=1.0e-4, atol=1.0e-16)
+
+
+def test_aerosol_plume_transport_releases_on_evaporation():
+    from aoba.aerosols import _aerosol_plume_transport_core
+
+    nz, nc = 40, 2
+    dz, z_c, rho = _column(nz, nc)
+    wf = _plume_flux(nz, nc, dz, rho, torch.device("cpu"))
+    q = torch.zeros((1, nz, nc))
+    q[:, :3] = 1.0e-9
+    r = torch.ones((1, nc))
+    _, wet_dry_air = _aerosol_plume_transport_core(q, rho, dz, torch.cat([wf[:9], torch.zeros_like(wf[9:10]), wf[10:]]), r)
+    _, wet_evap = _aerosol_plume_transport_core(q, rho, dz, wf, r)
+    assert torch.all(wet_evap < wet_dry_air)
