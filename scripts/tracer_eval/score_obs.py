@@ -325,6 +325,8 @@ def score_rnpb(run: Run) -> dict:
     print("rnpb: station climatologies (annual means; obs are multi-year, not the run year)")
     for var, f in fields.items():
         s = t[t.variable == var]
+        if var != "pb210_dep_bqm2yr":  # surface air: the lowest model level does not represent mountain sites
+            s = s[~(s.alt_m > 1500)]
         if not len(s):
             continue
         m = f[run.nearest_cell(s.lat.values, s.lon.values)]
@@ -333,8 +335,17 @@ def score_rnpb(run: Run) -> dict:
                     "r_log": float(np.corrcoef(np.log(m), np.log(s.value.values))[0, 1]) if len(s) > 2 else np.nan}
         print(f"  {var:18s} n={len(s):3d}  geo-ratio {out[var]['gmean_ratio']:.2f}  within x2 {out[var]['within_f2'] * 100:.0f}%  "
               f"r(log) {out[var]['r_log']:.2f}")
-        for (_, row), mv in zip(s.iterrows(), m):
-            print(f"      {row.station:24s} obs {row.value:8.3f}  model {mv:8.3f}  ratio {mv / row.value:5.2f}")
+        if len(s) <= 20:
+            for (_, row), mv in zip(s.iterrows(), m):
+                print(f"      {row.station:24s} obs {row.value:8.3f}  model {mv:8.3f}  ratio {mv / row.value:5.2f}")
+            continue
+        for la0, la1 in BANDS:
+            b = (s.lat.values >= la0) & (s.lat.values < la1)
+            if b.sum():
+                gr = float(np.exp(lr[b].mean()))
+                out[var][f"ratio_{la0}_{la1}"] = gr
+                print(f"      lat {la0:4d}..{la1:3d}  n={b.sum():3d}  obs median {np.median(s.value.values[b]):8.3f}  "
+                      f"model median {np.median(m[b]):8.3f}  geo-ratio {gr:5.2f}")
     return out
 
 
