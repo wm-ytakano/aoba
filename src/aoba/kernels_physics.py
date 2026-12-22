@@ -3010,16 +3010,17 @@ kernel void natural_aerosol_4sp_col(
     device const float* plume_top_in [[buffer(6)]], // [nc] wildfire plume top [m]
     device const float* fire_oc_f_in [[buffer(7)]], // [nc] wildfire fraction of OC emission [-]
     device const float* rh_3d_in    [[buffer(8)]],  // [nz, nc] or [1] when has_rh == 0
-    device float* q_out             [[buffer(9)]],  // [4, nz, nc]
-    device float* aod_out           [[buffer(10)]], // [4, nc]
-    constant ulong4& u_dim          [[buffer(11)]], // [n_sp, nz, nc, dz_cols]
-    constant float4& v_settle_4     [[buffer(12)]], // [v_ss, v_so4, v_bc, v_oc]
-    constant float4& v_dry_4        [[buffer(13)]], // [vd_ss, vd_so4, vd_bc, vd_oc]
-    constant float4& alpha_wet_4    [[buffer(14)]], // [aw_ss, aw_so4, aw_bc, aw_oc]
-    constant float4& mee_4          [[buffer(15)]], // [mee_ss, mee_so4, mee_bc, mee_oc]
-    constant float4& hygro_gamma_4  [[buffer(16)]], // [g_ss, g_so4, g_bc, g_oc]
-    constant float4& hygro_max_4    [[buffer(17)]], // [m_ss, m_so4, m_bc, m_oc]
-    constant float4& f_ctrl         [[buffer(18)]], // [dt, has_rh, 0, 0]
+    device const float* pflux_in    [[buffer(9)]],  // [nz, nc] layer precipitation flux, or [1] when has_pflux == 0
+    device float* q_out             [[buffer(10)]], // [4, nz, nc]
+    device float* aod_out           [[buffer(11)]], // [4, nc]
+    constant ulong4& u_dim          [[buffer(12)]], // [n_sp, nz, nc, dz_cols]
+    constant float4& v_settle_4     [[buffer(13)]], // [v_ss, v_so4, v_bc, v_oc]
+    constant float4& v_dry_4        [[buffer(14)]], // [vd_ss, vd_so4, vd_bc, vd_oc]
+    constant float4& alpha_wet_4    [[buffer(15)]], // [aw_ss, aw_so4, aw_bc, aw_oc]
+    constant float4& mee_4          [[buffer(16)]], // [mee_ss, mee_so4, mee_bc, mee_oc]
+    constant float4& hygro_gamma_4  [[buffer(17)]], // [g_ss, g_so4, g_bc, g_oc]
+    constant float4& hygro_max_4    [[buffer(18)]], // [m_ss, m_so4, m_bc, m_oc]
+    constant float4& f_ctrl         [[buffer(19)]], // [dt, has_rh, has_pflux, 0]
     uint gid                        [[thread_position_in_grid]])
 {
     uint n_sp = uint(u_dim.x);
@@ -3040,6 +3041,7 @@ kernel void natural_aerosol_4sp_col(
     float hm = (s == 0u) ? hygro_max_4.x   : ((s == 1u) ? hygro_max_4.y   : ((s == 2u) ? hygro_max_4.z   : hygro_max_4.w));
     float dt = f_ctrl.x;
     bool has_rh = (f_ctrl.y > 0.5f);
+    bool has_pflux = (f_ctrl.z > 0.5f);
 
     float pr = max(precip[c], 0.0f);
     if (s == 2u) {
@@ -3141,7 +3143,8 @@ kernel void natural_aerosol_4sp_col(
         z_wash_dn -= dz;
         float u_z = clamp(z_mid_k / 14000.0f, 0.0f, 1.0f);
         float w_wash = (z_mid_k < 14000.0f) ? (exp(-4.0f * u_z * u_z) * (1.0f - u_z)) : 0.0f;
-        float wash_k = exp(-min(aw * pr * w_wash * dt, 20.0f));
+        float p_wash = has_pflux ? max(pflux_in[idx2], 0.0f) : pr * w_wash;
+        float wash_k = exp(-min(aw * p_wash * dt, 20.0f));
         float mk_raw = rd * dz;
         float mk = max(mk_raw, 1.0e-5f);
         float q_cur;
@@ -14456,6 +14459,7 @@ def run_natural_aerosol_4sp_metal(
     rh_3d: torch.Tensor | None = None,
     hygro_gamma_4: tuple[float, float, float, float] = (0.52, 0.40, 0.0, 0.20),
     hygro_max_4: tuple[float, float, float, float] = (4.5, 3.2, 1.0, 1.9),
+    precip_flux_k: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     n_sp, nz, nc = q_in.shape
     dz_2d = dz_c.view(nz, -1).contiguous()
@@ -14477,6 +14481,11 @@ def run_natural_aerosol_4sp_metal(
         ], dim=0)
     has_rh = 1.0 if rh_3d is not None else 0.0
     rh_buf = rh_3d.contiguous() if rh_3d is not None else torch.zeros(1, dtype=q_in.dtype, device=q_in.device)
+    has_pflux = 1.0 if precip_flux_k is not None else 0.0
+    pflux_buf = (
+        precip_flux_k.to(q_in.dtype).contiguous() if precip_flux_k is not None
+        else torch.zeros(1, dtype=q_in.dtype, device=q_in.device)
+    )
     lib.natural_aerosol_4sp_col(
         q_in.contiguous(),
         rho_d.contiguous(),
@@ -14487,6 +14496,7 @@ def run_natural_aerosol_4sp_metal(
         plume_buf,
         foc_buf,
         rh_buf,
+        pflux_buf,
         q_out,
         aod_out,
         [n_sp, nz, nc, dz_2d.shape[1]],
@@ -14496,7 +14506,7 @@ def run_natural_aerosol_4sp_metal(
         [float(x) for x in mee_4],
         [float(x) for x in hygro_gamma_4],
         [float(x) for x in hygro_max_4],
-        [float(dt), has_rh, 0.0, 0.0],
+        [float(dt), has_rh, has_pflux, 0.0],
         threads=n_sp * nc,
     )
     return q_out, aod_out

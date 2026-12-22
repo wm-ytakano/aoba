@@ -42,8 +42,11 @@ def _ix(name: str) -> int:
     return BUDGET_FIELDS.index(name)
 
 
-def _run_aerosols(dev: torch.device, n_steps: int = 24, dt: float = 900.0):
-    """Six columns: ocean/land, with and without rain; returns state, start and end burdens, mean budget fluxes."""
+def _run_aerosols(dev: torch.device, n_steps: int = 24, dt: float = 900.0, pflux_shape: torch.Tensor | None = None):
+    """Six columns: ocean/land, with and without rain; returns state, start and end burdens, mean budget fluxes.
+
+    `pflux_shape` `[nz]`, when given, is the layer precipitation flux per unit surface precipitation.
+    """
     nz, nc = 40, 6
     dz, _, rho = _column(nz, nc, dev)
     st = torch.tensor([SURF_OCEAN, SURF_OCEAN, SURF_LAND, SURF_LAND, SURF_LAND, SURF_OCEAN], device=dev)
@@ -60,6 +63,7 @@ def _run_aerosols(dev: torch.device, n_steps: int = 24, dt: float = 900.0):
             aero, rho, dz, st, 295.0 * one, 9.0 * one, torch.zeros(nc, device=dev), pr, dt=dt,
             fire_bc_kg_m2s=2.0e-11 * one, fire_oc_kg_m2s=1.0e-10 * one, u_star_cell=0.4 * one,
             anthro_so4_kg_m2s=3.0e-11 * one, rh_3d=torch.full((nz, nc), 0.7, device=dev),
+            precip_flux_k=(pflux_shape.to(dev).unsqueeze(1) * pr if pflux_shape is not None else None),
         )
     b1 = torch.stack([(m * getattr(aero, f"q_{s}")).sum(0) for s in ("ss", "so4", "bc", "oc")])
     assert abs(float(aero.budget_acc_s) - n_steps * dt) < 1.0
@@ -249,3 +253,65 @@ def test_aerosol_plume_transport_releases_on_evaporation():
     _, wet_dry_air = _aerosol_plume_transport_core(q, rho, dz, torch.cat([wf[:9], torch.zeros_like(wf[9:10]), wf[10:]]), r)
     _, wet_evap = _aerosol_plume_transport_core(q, rho, dz, wf, r)
     assert torch.all(wet_evap < wet_dry_air)
+
+
+def test_precip_flux_profile_follows_release_and_evaporation():
+    from aoba.aerosols import precip_flux_profile
+
+    nz, nc = 40, 3
+    dz, z_c, rho = _column(nz, nc)
+    wf = _plume_flux(nz, nc, dz, rho, torch.device("cpu"))
+    wf[8] = torch.where(z_c < 6000.0, wf[8], 0.0)  # cloud tops at 6 km
+    dt = 600.0
+    f = precip_flux_profile(wf, rho, dz, dt)
+    assert torch.all(f >= 0.0)
+    top = int((wf[8].sum(dim=1) > 0.0).nonzero().max())
+    assert float(f[top + 1:].abs().max()) == 0.0  # nothing above the highest precipitating layer
+    # Flux out of the lowest layer = released minus evaporated (no layer runs dry here)
+    sfc = (wf[8].sum(dim=0) - (wf[9] * rho * dz).sum(dim=0)) / dt
+    p = torch.zeros(nc)
+    for k in range(nz - 1, -1, -1):  # face fluxes back from the layer means
+        p_bot = 2.0 * f[k] * dt - p
+        p = p_bot
+    f_bot = p / dt
+    assert torch.allclose(f_bot, sfc, rtol=1.0e-4)
+    # Evaporation in the lowest 2 km: the flux shrinks downward there
+    k2 = int((z_c[:, 0] < 2000.0).nonzero().max())
+    assert torch.all(f[0] < f[k2])
+    # A layer that would evaporate more than reaches it runs dry instead of going negative
+    wf2 = wf.clone()
+    wf2[9] = 1.0
+    assert float(precip_flux_profile(wf2, rho, dz, dt)[0].abs().max()) == 0.0
+
+
+def test_aerosol_flux_washout_closes_and_matches_on_gpu() -> None:
+    """With the layer-flux washout the budget closes, CPU and GPU agree, and layers without precipitation flux keep
+    their aerosol even under surface rain."""
+    nz = 40
+    dz, z_c, _ = _column(nz, 1)
+    shape = torch.where(z_c[:, 0] < 4000.0, 1.0, 0.0)
+    out = {}
+    for dev in _DEVS:
+        aero, b0, b1, mean, t_tot, pr = _run_aerosols(dev, pflux_shape=shape)
+        for i, sp in enumerate(("ss", "so4", "bc", "oc")):
+            e, d, w = mean[f"emis_{sp}"], mean[f"drydep_{sp}"], mean[f"wetdep_{sp}"]
+            resid = (b1[i] - b0[i]) - t_tot * (e - d - w)
+            scale = b0[i] + t_tot * (e + d + w)
+            assert float((resid.abs() / scale).max()) < 2.0e-3, (dev, sp, resid, scale)
+            assert float(w[4]) > float(w[3]) > 0.0, (dev, sp, w)
+        out[dev.type] = (mean, aero)
+        # No flux anywhere: no wet removal although the surface precipitation is unchanged
+        _, _, _, mean0, _, pr0 = _run_aerosols(dev, n_steps=4, pflux_shape=torch.zeros(nz))
+        for sp in ("ss", "so4", "bc", "oc"):
+            assert float(mean0[f"wetdep_{sp}"].abs().max()) <= 1.0e-4 * float(mean0[f"drydep_{sp}"].abs().max()), sp
+    # Less washout aloft than the fixed 14 km profile: more sulfate stays above 4 km in the rainiest column
+    aero_fixed = _run_aerosols(_DEVS[0])[0]
+    hi = z_c[:, 0] > 4000.0
+    assert float(out["cpu"][1].q_so4[hi, 4].sum()) > float(aero_fixed.q_so4[hi, 4].sum())
+    if "cuda" in out:
+        for k, v in out["cpu"][0].items():
+            if k.endswith("_dust") or k.endswith("rn222") or k.endswith("pb210"):
+                continue
+            ref = float(v.abs().max())
+            if ref > 0.0:
+                assert float((v - out["cuda"][0][k].cpu()).abs().max()) < 2.0e-3 * ref, k

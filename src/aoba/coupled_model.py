@@ -190,6 +190,7 @@ class AOBAConfig:
     enable_bgc_fe_lnox_coupling: bool = True # Dust Fe ocean fertilization & LNOx marine NO3 deposition into FlexPFT
     enable_bvoc_soa: bool = True             # EEO forest BVOC (isoprene/monoterpene) -> SOA -> CCN feedback
     enable_radionuclide_tracers: bool = False  # Passive 222Rn and 210Pb (Jacob et al., 1997) to test transport and wet removal
+    enable_aerosol_flux_washout: bool = False  # Washout follows the closure's layer precipitation flux, not a fixed 14 km profile (needs water isotopes)
     enable_aerosol_convective_transport: bool = False  # Aerosols, 222Rn, 210Pb ride the closure's plume with in-plume scavenging (needs water isotopes)
     enable_prognostic_ch4_n2o: bool = False  # Prognostic natural CH4 (wetland/fire/OH) & N2O (soil/ocean/UV) cycles
     enable_silicate_weathering: bool = False # Carbonate-silicate weathering CO2 thermostat & riverine alkalinity
@@ -2035,6 +2036,8 @@ def init_aoba_model(
         init_radionuclide_tracers(model.aerosols, mesh.lat_cell)
     if bool(cfg.enable_aerosol_convective_transport) and not bool(cfg.enable_water_isotopes):
         warnings.warn("enable_aerosol_convective_transport needs the closure water fluxes of enable_water_isotopes; it does nothing without them")
+    if bool(cfg.enable_aerosol_flux_washout) and not bool(cfg.enable_water_isotopes):
+        warnings.warn("enable_aerosol_flux_washout needs the closure water fluxes of enable_water_isotopes; it does nothing without them")
     if str(cfg.ocean_mode).strip().lower() == "prescribed_sst":
         from aoba.ocean_prescribed import init_prescribed_ocean_state, step_prescribed_ocean
 
@@ -11429,7 +11432,7 @@ def step_aoba_model(
         )
     )
     if _can_super_post_esm:
-        from aoba.aerosols import compute_bvoc_soa_emission, step_natural_aerosols_column
+        from aoba.aerosols import compute_bvoc_soa_emission, precip_flux_profile, step_natural_aerosols_column
         from aoba.land_carbon import apply_lulcc_carbon_fluxes, step_land_carbon_and_fire
         from aoba.lightning import LNOX_KG_N_PER_FLASH
         from aoba.mesosphere import step_prognostic_nox
@@ -11816,6 +11819,10 @@ def step_aoba_model(
                     q_dust_3d=(qdt_o if _do_dust else None),
                     dust_budget_kgm2s=du_budget_o,
                     water_flux=(flux_iso_i if bool(cfg.enable_aerosol_convective_transport) else None),
+                    precip_flux_k=(
+                        precip_flux_profile(flux_iso_i, arho_i, atmos.dz_c, dt)
+                        if (bool(cfg.enable_aerosol_flux_washout) and flux_iso_i is not None) else None
+                    ),
                 )
             if _do_snow_bc:
                 sfc_cp = copy.copy(sfc_sub)
@@ -12457,7 +12464,7 @@ def step_aoba_model(
         rh_host_end = None
 
         if bool(cfg.enable_natural_aerosols) or bool(cfg.enable_anthro_aerosols):
-            from aoba.aerosols import init_natural_aerosol_state, step_natural_aerosols_column
+            from aoba.aerosols import init_natural_aerosol_state, precip_flux_profile, step_natural_aerosols_column
 
             if model.aerosols is None:
                 model.aerosols = init_natural_aerosol_state(nz, nc, device=atmos.q_n.device, dtype=atmos.q_n.dtype)
@@ -12562,6 +12569,10 @@ def step_aoba_model(
                 q_dust_3d=(atmos.q_dust if bool(cfg.enable_dust) else None),
                 dust_budget_kgm2s=dust_budget_cell,
                 water_flux=(flux_iso if bool(cfg.enable_aerosol_convective_transport) else None),
+                precip_flux_k=(
+                    precip_flux_profile(flux_iso, atmos.rho_d, atmos.dz_c, dt)
+                    if (bool(cfg.enable_aerosol_flux_washout) and flux_iso is not None) else None
+                ),
             )
         # 8b-2. SNICAR Snow/Sea-Ice BC + Dust Albedo Darkening (Flanner et al., 2007, 2009)
         if bool(cfg.enable_snow_bc_darkening):
