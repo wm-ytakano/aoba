@@ -506,6 +506,10 @@ PARAM_DOCS: dict[str, dict[str, str]] = {
         "ja": "海塩・硫酸塩・BC・有機物エアロゾルと 210Pb の降水による除去を、地上降水に 14 km まで届く固定の鉛直分布を掛けた量ではなく、閉鎖式が各層で出す降水量（上から積算した降水生成から再蒸発を引いたもの）に比例させる（既定 false、OSSP の閉鎖式が動くとき）。雲より上の層は除去されない。",
         "en": "Scale the precipitation washout of sea salt, sulfate, BC and OC aerosols and 210Pb with the closure's own layer precipitation flux (precipitation released above, less what evaporates) instead of the surface precipitation times a fixed profile reaching 14 km (default false; works where the OSSP closure runs). Layers above the precipitating cloud are not washed.",
     },
+    "enable_aerosol_rainout": {
+        "ja": "海塩・硫酸塩・BC・有機物エアロゾルと 210Pb の降水による除去を、地上降水に比例する一括の係数ではなく、雲内と雲下に分けて計算する（既定 false）。雲内は閉鎖式が各層で作る降水量と捕捉率（Stier et al., 2005）による一次の除去（Jacob et al., 2000; Liu et al., 2001）、雲下は降水の通過量と衝突係数（Croft et al., 2009）による。降水の再蒸発に応じて放出する。有効なときは enable_aerosol_flux_washout より優先する。",
+        "en": "Remove sea salt, sulfate, BC and OC aerosols and 210Pb by separate in-cloud and below-cloud scavenging instead of one bulk coefficient times precipitation (default false). In-cloud removal is a first-order loss driven by the precipitation the closure forms in each layer (Jacob et al., 2000; Liu et al., 2001) with the scavenged shares of Stier et al. (2005); below cloud the falling precipitation collects particles with the coefficients of Croft et al. (2009). Evaporating precipitation releases them. Takes precedence over enable_aerosol_flux_washout.",
+    },
     "enable_prognostic_ch4_n2o": {
         "ja": "湿地・山火事・土壌・海洋 OMZ からの CH₄ / N₂O 放出と OH・成層圏 UV 消滅を解く温室効果ガス予報を有効化。",
         "en": "Enable prognostic global CH₄ and N₂O budgets balancing natural sources against OH and stratospheric UV sinks.",

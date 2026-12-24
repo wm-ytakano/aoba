@@ -123,6 +123,7 @@ enable_bvoc_soa = true
 enable_radionuclide_tracers = true
 enable_aerosol_convective_transport = true
 enable_aerosol_flux_washout = false
+enable_aerosol_rainout = false
 enable_prognostic_ch4_n2o = false
 enable_silicate_weathering = false
 enable_co2_3d_transport = false

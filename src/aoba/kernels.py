@@ -144,6 +144,7 @@ from aoba.kernels_physics import (
     run_water_isotopes_conv_metal,
     run_water_isotopes_metal,
     run_aerosol_plume_metal,
+    run_aerosol_rainout_metal,
 )
 from aoba.kernels_ac_grid import (
     AC_GRID_METAL_SHADER_SRC,
@@ -4678,6 +4679,12 @@ def dispatch_aerosol_plume_metal(q: torch.Tensor, *args: Any) -> tuple[torch.Ten
     lib = _get_gpu_lib(q.device)
     assert lib is not None
     return run_aerosol_plume_metal(lib, q, *args)
+
+
+def dispatch_aerosol_rainout_metal(q: torch.Tensor, *args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    lib = _get_gpu_lib(q.device)
+    assert lib is not None
+    return run_aerosol_rainout_metal(lib, q, *args)
 
 
 def dispatch_water_isotopes_conv_metal(q_n_18o: torch.Tensor, *args: Any) -> tuple[torch.Tensor, ...]:

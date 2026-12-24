@@ -190,6 +190,7 @@ class AOBAConfig:
     enable_bvoc_soa: bool = True             # EEO forest BVOC (isoprene/monoterpene) -> SOA -> CCN feedback
     enable_radionuclide_tracers: bool = False  # Passive 222Rn and 210Pb (Jacob et al., 1997) to test transport and wet removal
     enable_aerosol_flux_washout: bool = False  # Washout follows the closure's layer precipitation flux, not a fixed 14 km profile
+    enable_aerosol_rainout: bool = False  # Separate in-cloud and below-cloud scavenging by the closure's layer precipitation, instead of the bulk washout
     enable_aerosol_convective_transport: bool = False  # Aerosols, 222Rn, 210Pb ride the closure's plume with in-plume scavenging
     enable_prognostic_ch4_n2o: bool = False  # Prognostic natural CH4 (wetland/fire/OH) & N2O (soil/ocean/UV) cycles
     enable_silicate_weathering: bool = False # Carbonate-silicate weathering CO2 thermostat & riverine alkalinity
@@ -9818,6 +9819,7 @@ def step_aoba_model(
                             bool(cfg.enable_water_isotopes)
                             or bool(cfg.enable_aerosol_convective_transport)
                             or bool(cfg.enable_aerosol_flux_washout)
+                            or bool(cfg.enable_aerosol_rainout)
                         )
                     ),
                     buoy_flux_sfc=buoy_cbl_stu_all,
@@ -11821,6 +11823,7 @@ def step_aoba_model(
                     q_dust_3d=(qdt_o if _do_dust else None),
                     dust_budget_kgm2s=du_budget_o,
                     water_flux=(flux_iso_i if bool(cfg.enable_aerosol_convective_transport) else None),
+                    rainout_flux=(flux_iso_i if bool(cfg.enable_aerosol_rainout) else None),
                     precip_flux_k=(
                         precip_flux_profile(flux_iso_i, arho_i, atmos.dz_c, dt)
                         if (bool(cfg.enable_aerosol_flux_washout) and flux_iso_i is not None) else None
@@ -12571,6 +12574,7 @@ def step_aoba_model(
                 q_dust_3d=(atmos.q_dust if bool(cfg.enable_dust) else None),
                 dust_budget_kgm2s=dust_budget_cell,
                 water_flux=(flux_iso if bool(cfg.enable_aerosol_convective_transport) else None),
+                rainout_flux=(flux_iso if bool(cfg.enable_aerosol_rainout) else None),
                 precip_flux_k=(
                     precip_flux_profile(flux_iso, atmos.rho_d, atmos.dz_c, dt)
                     if (bool(cfg.enable_aerosol_flux_washout) and flux_iso is not None) else None
